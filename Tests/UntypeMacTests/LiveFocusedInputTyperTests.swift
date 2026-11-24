@@ -44,15 +44,12 @@ import Testing
     #expect(transcript.partial.isEmpty)
 }
 
-@Test func liveKeyboardChunksNeverSplitACharacterOrExceedTheEventLimit() {
-    let text = String(repeating: "ab👍🏽", count: 12)
-    let chunks = LiveKeyboardPoster.unicodeChunks(text)
-    #expect(chunks.allSatisfy { $0.count <= 20 })
-    let rebuilt = chunks.map { String(utf16CodeUnits: $0, count: $0.count) }.joined()
-    #expect(rebuilt == text)
-    for chunk in chunks {
-        #expect(String(utf16CodeUnits: chunk, count: chunk.count).unicodeScalars.allSatisfy { !(0xD800...0xDFFF).contains($0.value) })
-    }
+@Test func liveKeystrokesCarryOneWholeCharacterEach() {
+    let text = "Hello, how are you? Καλά 👍🏽"
+    let keystrokes = LiveKeyboardPoster.unicodeKeystrokes(text)
+    #expect(keystrokes.count == text.count)
+    let characters = keystrokes.map { String(utf16CodeUnits: $0, count: $0.count) }
+    #expect(characters == text.map(String.init))
 }
 
 @Test func syntheticKeyboardEventsCarryTheUntypeMarker() throws {

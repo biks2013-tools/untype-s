@@ -2,6 +2,9 @@
 
 ## Pending Items
 
+### P1 - Live typing into web-based terminals (Sandbox Connect): on-device check pending (2026-11-24)
+- Touches focused-input delivery. Checked with `swift build` and unit tests (366/366); the keystrokes into the app can only be checked in the installed app (local build 50.24). To check: (1) with the cursor in the Sandbox Connect terminal prompt, dictate "Hello, how are you?": the whole sentence appears while speaking and after release, `focused_input.ok=true`; (2) the same in cmux, TextEdit and a browser field still delivers, with no missing or doubled characters on a long sentence; (3) with Refine on, the refined text replaces the live text correctly in the Sandbox Connect prompt.
+
 ### P1 - A meeting recording stopped when its live transcription lost the connection (FR-116): in Mac build 112 (installed 2026-12-12), not tried in a recording
 
 Cause: one Soniox stream per side for the whole meeting, and any error of it stopped the recording (event log 2026-12-09 13:28Z, after 72 minutes). Fix: the recording goes on, the stream is replaced (see FR-116). To do: check in a recording by switching Wi-Fi off for 20 seconds: the overlay must say the live transcript is lost and then back, the event log must have "lost its connection" and "connected again", the transcript must have the line about the gap, and the audio files must cover the whole time. Open: (1) while a side is not connected its audio is not transcribed afterwards either (it is in the audio files; untype studio can transcribe a file); (2) the speakers' numbers of the call restart after a reconnection; (3) the iPhone's meeting recording has its own stream code (`ios/UntypeApp/MeetingTranscriptionStream.swift`) and was not looked at for the same fault; (4) the last recording the user thought had stopped by itself (2026-12-11 16:17) is logged as stopped from the record button, 2.5 s after a hotkey release: not explained.
@@ -454,6 +457,9 @@ The source project has unit tests but no live provider or UI automation harness.
 - 2026-05-30: No new runtime dependencies added for focused-input target restoration. Implementation reuses existing AppKit workspace activation tracking and the existing focused-input delivery path.
 
 ## Completed Items
+
+### 2026-11-24 - Live typing lost most characters in the Sandbox Connect terminal
+Dictating "Hello, how are you?" into the Sandbox Connect terminal (Tauri web view, xterm.js) left "Ho   o?". Cause: `LiveKeyboardPoster` put up to 20 UTF-16 units of text in one key event; xterm.js takes a single character from the key press (`String.fromCharCode(charCode)`) and then ignores the `input` event that holds the whole string, so only the first character of every event reached the shell, while untype recorded the whole text as typed (`focused_input.method=live-typed`, `ok=true`). Solution: `LiveKeyboardPoster.unicodeKeystrokes` posts one character per key event, like the regular `unicode-events` delivery in `FocusedInputHelper`. Test: `liveKeystrokesCarryOneWholeCharacterEach`.
 
 - **2026-12-12 — Mac build 112 (0.1.0).** `scripts/package-macos-app.sh --bundle-id com.local.untype --version 0.1.0 --build 112 --sign-identity 2C7D6068C232BA74073D56085DDBB04E5F14DF30 --notary-profile untype-notary --dmg`. Tests 731/731; `status: Accepted` for the app and the disk image; Gatekeeper `Notarized Developer ID` for both. SHA-256 of `untype-0.1.0.dmg`: `4b14eef7920c4421f1f63f5dd91f1c437825137752f90fdba6fc04b975f1d0e9`. Installed on the development Mac over build 111 (kept as `.build/deploy/untype.app.build111-backup`). Carries FR-116 (a meeting recording goes on when its live transcription loses the connection), and for the Mac the order of saved conversations (FR-112), the agent's tools for its earlier conversations without the switch (FR-113) and the `openai-live` provider (FR-110).
 
