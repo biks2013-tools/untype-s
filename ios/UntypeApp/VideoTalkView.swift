@@ -26,12 +26,17 @@ final class VideoTalkPhone: ObservableObject {
 
     /// The conversations kept for the video (or for the agent), newest first.
     @Published private(set) var earlier: [VideoConversationRecord.Saved] = []
+    /// The documents written from them (FR-92), newest first.
+    @Published private(set) var earlierDocuments: [URL] = []
+    /// A document to read: just written, or chosen from the earlier ones.
+    @Published var document: WrittenDocument?
 
     func loadEarlier(_ entry: VideoDigestEntry?, library: URL?) {
         let access = library?.startAccessingSecurityScopedResource() ?? false
         defer { if access { library?.stopAccessingSecurityScopedResource() } }
         let folder = entry.map { (try? VideoDigestFolder(url: $0.folder))?.conversations } ?? library.map(VideoAgent.conversations(in:))
         earlier = folder.map(VideoConversationRecord.all(in:)) ?? []
+        earlierDocuments = folder.map(VideoConversationRecord.documents(in:)) ?? []
     }
 
     /// `entry` nil: the video agent (FR-91), which transcribes through `videos`.
@@ -52,14 +57,22 @@ final class VideoTalkPhone: ObservableObject {
             audio.onLevel = { [weak self] level in
                 Task { @MainActor in self?.level = level }
             }
+            // Without the model of Refine the conversation goes on, without the document tool.
+            var documents: VideoConversationDocuments?
+            if let config = try? settings.modelConfig(systemPrompt: "") {
+                let docx = videos.docx
+                documents = VideoConversationDocuments(llm: { config }, docx: { docx }, written: { [weak self] file in
+                    Task { @MainActor in self?.document = WrittenDocument(file: file) }
+                })
+            }
             let conversation: VideoConversation
             if let entry {
-                conversation = try VideoConversation(folder: VideoDigestFolder(url: entry.folder), settings: talk, audio: audio)
+                conversation = try VideoConversation(folder: VideoDigestFolder(url: entry.folder), settings: talk, audio: audio, documents: documents)
             } else {
                 guard let library else {
                     throw AppError("Choose the videos folder first.")
                 }
-                conversation = VideoAgent.conversation(library: library, settings: talk, audio: audio, changed: {
+                conversation = VideoAgent.conversation(library: library, settings: talk, audio: audio, documents: documents, changed: {
                     Task { @MainActor in videos.refresh() }
                 }, transcribe: { url in
                     try await videos.transcribe(url, settings: settings)
@@ -111,6 +124,34 @@ final class VideoTalkPhone: ObservableObject {
     func applySearch(_ settings: AppSettings) {
         guard let conversation, isTalking, let search = try? settings.searchSettings() else { return }
         conversation.searchSettings = search
+    }
+}
+
+/// A document written from a conversation, as a sheet's item.
+struct WrittenDocument: Identifiable {
+    let file: URL
+    var id: String { file.path }
+}
+
+/// Reads a written document, with Share for it and its Word file.
+private struct WrittenDocumentView: View {
+    let document: WrittenDocument
+    let library: URL?
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            WebPage(file: document.file, root: library)
+                .navigationTitle("Document")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
+                    ToolbarItem(placement: .primaryAction) {
+                        let docx = document.file.deletingPathExtension().appendingPathExtension("docx")
+                        ShareLink(items: FileManager.default.fileExists(atPath: docx.path) ? [document.file, docx] : [document.file]) { Image(systemName: "square.and.arrow.up") }
+                    }
+                }
+        }
     }
 }
 
@@ -200,10 +241,21 @@ struct VideoTalkView: View {
                         .foregroundStyle(.secondary)
                     Spacer()
                 }
-                if !talk.isTalking, reading == nil, !talk.earlier.isEmpty {
-                    Menu("Earlier conversations (\(talk.earlier.count))") {
-                        ForEach(talk.earlier) { saved in
-                            Button("\(saved.record.started.formatted(date: .abbreviated, time: .shortened)) · \(saved.record.turns.count) turns") { reading = saved }
+                if !talk.isTalking, reading == nil, !(talk.earlier.isEmpty && talk.earlierDocuments.isEmpty) {
+                    HStack(spacing: 16) {
+                        if !talk.earlier.isEmpty {
+                            Menu("Earlier conversations (\(talk.earlier.count))") {
+                                ForEach(talk.earlier) { saved in
+                                    Button("\(saved.record.started.formatted(date: .abbreviated, time: .shortened)) · \(saved.record.turns.count) turns") { reading = saved }
+                                }
+                            }
+                        }
+                        if !talk.earlierDocuments.isEmpty {
+                            Menu("Documents (\(talk.earlierDocuments.count))") {
+                                ForEach(talk.earlierDocuments, id: \.self) { file in
+                                    Button(file.deletingPathExtension().lastPathComponent) { talk.document = WrittenDocument(file: file) }
+                                }
+                            }
                         }
                     }
                     .font(.footnote)
@@ -221,6 +273,9 @@ struct VideoTalkView: View {
         // No open microphone to a paid service once the sheet or the app is left.
         .onDisappear { talk.end() }
         .onAppear { talk.loadEarlier(entry, library: library) }
+        .sheet(item: $talk.document) { document in
+            WrittenDocumentView(document: document, library: library)
+        }
         .onChange(of: talk.isTalking) { _, talking in
             if !talking { talk.loadEarlier(entry, library: library) }
         }

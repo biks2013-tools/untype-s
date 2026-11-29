@@ -375,12 +375,14 @@ public enum VideoAgent {
         library: URL,
         settings: VideoConversationSettings,
         audio: LiveVoiceAudio,
+        documents: VideoConversationDocuments? = nil,
         changed: (@Sendable () -> Void)? = nil,
         transcribe: @escaping VideoAgentTools.Transcribe
     ) -> VideoConversation {
         let search = WebSearchTool(apiKey: settings.searchKey, settings: settings.search)
         let tools = VideoAgentTools(library: library, web: search, transcribe: transcribe)
-        let conversation = VideoConversation(title: "Video agent", instruction: VideoAgentTools.instruction, toolbox: tools, search: search, keptIn: conversations(in: library), settings: settings, audio: audio)
+        let instruction = VideoAgentTools.instruction + (documents == nil ? "" : "\n" + VideoConversationDocuments.instruction)
+        let conversation = VideoConversation(title: "Video agent", instruction: instruction, toolbox: tools, search: search, keptIn: conversations(in: library), settings: settings, audio: audio, documents: documents)
         tools.onChanged = changed
         // A video that is talked about keeps the conversation too.
         tools.onOpened = { [weak conversation] folder in

@@ -64,3 +64,6 @@ ios/UntypeControls/Info.plist
 ios/UntypeShare/Info.plist
 ios/UntypeApp/untype.entitlements
 ios/UntypeShare/UntypeShare.entitlements
+
+# The Action items pane keeps its page here; it holds this machine's paths.
+docs/action-items.html

@@ -107,6 +107,9 @@ public enum VideoConversationContext {
             "Keep answers short, as in a conversation, unless the user asks for detail.",
             "The microphone may also pick up other people talking near the user, a television or other sounds. Answer only what is addressed to you in this conversation; say nothing to speech that is clearly not."
         ]
+        if tools.contains(where: { $0.name == VideoConversationDocuments.tool.name }) {
+            lines.append(VideoConversationDocuments.instruction)
+        }
         if tools.contains(where: { $0.name == "web_search" }) {
             lines.append("For what the transcript does not cover, or when the user asks you to look something up, use web_search (and web_page for a listed result whose content you still need). Say in a few words that you are searching before you call it, and say which site an answer comes from.")
         }
@@ -158,6 +161,12 @@ extension VideoConversationRecord {
         public let file: URL
         public let record: VideoConversationRecord
         public var id: String { file.path }
+    }
+
+    /// The documents written from conversations kept in a folder, newest first.
+    public static func documents(in folder: URL) -> [URL] {
+        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+        return files.filter { $0.pathExtension == "html" }.sorted { $0.lastPathComponent > $1.lastPathComponent }
     }
 
     /// The conversations kept in a folder (a video's `.conversations`, or the agent's), newest first.
@@ -263,16 +272,18 @@ public final class VideoConversation: ObservableObject {
     private var toolCalls = 0
 
     /// About one video (FR-90). Throws when the video has no transcript here or it is too long.
-    public convenience init(folder: VideoDigestFolder, settings: VideoConversationSettings, audio: LiveVoiceAudio, searchHTTP: @escaping WebSearchTool.HTTP = WebSearchTool.live, urlSession: URLSession = .shared) throws {
+    /// `documents`: with it the model can write a document from the conversation (FR-92).
+    public convenience init(folder: VideoDigestFolder, settings: VideoConversationSettings, audio: LiveVoiceAudio, documents: VideoConversationDocuments? = nil, searchHTTP: @escaping WebSearchTool.HTTP = WebSearchTool.live, urlSession: URLSession = .shared) throws {
         let search = WebSearchTool(apiKey: settings.searchKey, settings: settings.search, http: searchHTTP)
-        let (title, instruction) = try VideoConversationContext.instruction(for: folder, tools: WebSearchTool.tools)
-        self.init(title: title, instruction: instruction, toolbox: search, search: search, keptIn: folder.conversations, settings: settings, audio: audio, urlSession: urlSession)
+        let (title, instruction) = try VideoConversationContext.instruction(for: folder, tools: WebSearchTool.tools + (documents == nil ? [] : [VideoConversationDocuments.tool]))
+        self.init(title: title, instruction: instruction, toolbox: search, search: search, keptIn: folder.conversations, settings: settings, audio: audio, documents: documents, urlSession: urlSession)
     }
 
     /// With any instruction and tools (the video agent, FR-91). `search`:
     /// the web search among the tools, whose sizes can change while talking.
     /// `keptIn`: the folder that gets the conversation's file.
-    public init(title: String, instruction: String, toolbox: LiveVoiceToolbox, search: WebSearchTool, keptIn: URL, settings: VideoConversationSettings, audio: LiveVoiceAudio, urlSession: URLSession = .shared) {
+    public init(title: String, instruction: String, toolbox: LiveVoiceToolbox, search: WebSearchTool, keptIn: URL, settings: VideoConversationSettings, audio: LiveVoiceAudio, documents: VideoConversationDocuments? = nil, urlSession: URLSession = .shared) {
+        self.documents = documents
         self.title = title
         self.instruction = instruction
         self.toolbox = toolbox
@@ -291,6 +302,15 @@ public final class VideoConversation: ObservableObject {
         }
         keptIn.append(folder)
         save()
+    }
+
+    private let documents: VideoConversationDocuments?
+    /// The web pages read in the conversation, for a document written from it.
+    private var sources: [VideoConversationMaterial.Source] = []
+    private var documentsWritten = 0
+
+    private var tools: [LiveVoiceTool] {
+        toolbox.tools + (documents == nil ? [] : [VideoConversationDocuments.tool])
     }
 
     /// Nothing is in progress since then: no answer being given, no tool running.
@@ -331,7 +351,7 @@ public final class VideoConversation: ObservableObject {
 
     private func connect() {
         let session = LiveVoiceSession(
-            .init(provider: settings.provider, model: settings.model, apiKey: settings.apiKey, transcriptionModel: settings.transcriptionModel, instruction: instruction, tools: toolbox.tools, resumeHandle: resumeHandle),
+            .init(provider: settings.provider, model: settings.model, apiKey: settings.apiKey, transcriptionModel: settings.transcriptionModel, instruction: instruction, tools: tools, resumeHandle: resumeHandle),
             urlSession: urlSession
         )
         current.session = session
@@ -445,7 +465,12 @@ public final class VideoConversation: ObservableObject {
             var results: [(call: LiveVoiceToolCall, output: String)] = []
             for (call, index) in entries {
                 let began = Date()
-                let output = await toolbox.run(name: call.name, arguments: call.arguments)
+                let output: String
+                if call.name == VideoConversationDocuments.tool.name, let self {
+                    output = await self.writeDocument(call.arguments)
+                } else {
+                    output = await toolbox.run(name: call.name, arguments: call.arguments)
+                }
                 results.append((call, output))
                 self?.finished(call, output: output, turn: index, seconds: Date().timeIntervalSince(began))
             }
@@ -458,7 +483,96 @@ public final class VideoConversation: ObservableObject {
         toolCalls += 1
         onEvent("video talk: \(call.name) took \(Int(seconds * 1000)) ms, \(output.count) characters")
         turns[index].text += "\n" + Self.summary(of: output)
+        remember(output)
         save()
+    }
+
+    /// Keeps the pages a web tool read, for a document.
+    private func remember(_ output: String) {
+        guard let object = (try? JSONSerialization.jsonObject(with: Data(output.utf8))) as? [String: Any] else {
+            return
+        }
+        var read: [(url: String, title: String, content: String)] = []
+        for result in object["results"] as? [[String: Any]] ?? [] {
+            if let url = result["url"] as? String, let content = result["content"] as? String ?? result["extract"] as? String, !content.isEmpty {
+                read.append((url, result["title"] as? String ?? "", content))
+            }
+        }
+        if object["results"] == nil, let url = object["url"] as? String, let content = object["content"] as? String {
+            read.append((url, "", content))
+        }
+        for page in read {
+            if let index = sources.firstIndex(where: { $0.url == page.url }) {
+                // The whole page replaces the search's short extract.
+                if page.content.count > sources[index].content.count {
+                    sources[index].content = page.content
+                }
+            } else {
+                sources.append(.init(url: page.url, title: page.title, content: page.content))
+            }
+        }
+    }
+
+    /// The videos this conversation is kept with (the one it is about, or those the agent opened).
+    private func videos() -> [VideoConversationMaterial.Video] {
+        var budget = VideoConversationDocumentWriter.transcriptCharacters
+        return keptIn.compactMap { kept -> VideoConversationMaterial.Video? in
+            guard let folder = try? VideoDigestFolder(url: kept.deletingLastPathComponent()), let info = (try? VideoDigestPipeline.job(folder))?.video else {
+                return nil
+            }
+            let transcript = VideoConversationContext.transcript(VideoDigestPipeline.readSegments(folder))
+            guard !transcript.isEmpty, transcript.count <= budget else {
+                return .init(info: info, transcript: nil)
+            }
+            budget -= transcript.count
+            return .init(info: info, transcript: transcript)
+        }
+    }
+
+    /// Writes a document from the conversation so far (FR-92) beside its
+    /// record; the answer tells the voice model what was written.
+    private func writeDocument(_ arguments: String) async -> String {
+        guard let documents else {
+            return LiveVoiceWire.json(["error": "Documents cannot be written here."])
+        }
+        do {
+            let given = (try? JSONSerialization.jsonObject(with: Data(arguments.utf8))) as? [String: Any] ?? [:]
+            guard let language = (given["language"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !language.isEmpty else {
+                throw VideoDigestError.source("write_document needs the language to write in.")
+            }
+            let llm = try documents.llm()
+            let material = VideoConversationMaterial(videos: videos(), turns: turns.filter { !$0.text.hasPrefix(VideoConversationDocuments.tool.name) }, sources: sources, started: started)
+            guard material.turns.contains(where: { $0.role == .user && !$0.text.isEmpty }) else {
+                throw VideoDigestError.source("Nothing has been said yet to write a document from.")
+            }
+            let document = try await VideoConversationDocumentWriter(llm: llm).write(material, focus: given["focus"] as? String ?? "", language: language, title: given["title"] as? String)
+            let page = VideoConversationDocumentPage(document: document, material: material, voiceModel: "\(settings.provider.title) (\(settings.model))", textModel: llm.model)
+            documentsWritten += 1
+            let name = "\(Self.stamp.string(from: started))-document-\(documentsWritten)"
+            let html = Data(page.html().utf8)
+            let docx = documents.docx() ? try page.docx() : nil
+            var shown: URL?
+            for (index, folder) in keptIn.enumerated() {
+                if index > 0, !FileManager.default.fileExists(atPath: folder.deletingLastPathComponent().path) {
+                    continue
+                }
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                let file = folder.appendingPathComponent(name + ".html")
+                try html.write(to: file, options: .atomic)
+                try docx?.write(to: folder.appendingPathComponent(name + ".docx"), options: .atomic)
+                // The copy beside a video is the one to show, when there is one.
+                if shown == nil || index > 0 {
+                    shown = shown.map { _ in file } ?? file
+                }
+            }
+            onEvent("video talk: a document of \(document.sections.count) sections was written from \(material.turns.count) turns, \(material.videos.count) videos, \(material.sources.count) pages")
+            if let shown {
+                documents.written?(shown)
+            }
+            return LiveVoiceWire.json(["done": "The document was written and saved.", "title": document.title, "sections": document.sections.map(\.title), "word_file": docx != nil])
+        } catch {
+            return LiveVoiceWire.json(["error": error.localizedDescription])
+        }
     }
 
     /// What a tool gave back, for the list of turns: the results' titles and
@@ -485,6 +599,9 @@ public final class VideoConversation: ObservableObject {
         }
         if let transcript = object["transcript"] as? String {
             return "\(object["title"] as? String ?? "") [transcript: \(transcript.count.formatted()) characters]"
+        }
+        if let sections = object["sections"] as? [String], let title = object["title"] as? String {
+            return "“\(title)”: " + sections.joined(separator: " · ")
         }
         if let done = object["done"] as? String {
             return done

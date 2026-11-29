@@ -53,6 +53,8 @@ public final class VideoDigestModel: ObservableObject {
         talkWindow = window
         window.model.onEvent = onEvent
         window.model.dictating = dictating
+        window.model.llm = llmConfig
+        window.model.wantsDocx = { [weak self] in self?.docx ?? false }
         window.model.transcribe = { [weak self] url in
             guard let self else { throw VideoDigestError.configuration("untype is closing.") }
             return try await self.transcribe(url)
@@ -408,6 +410,8 @@ struct VideoChannelsView: View {
     let close: () -> Void
     @State private var address = ""
     @State private var topic = ""
+    @State private var text = ""
+    @State private var fromText = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -422,6 +426,48 @@ struct VideoChannelsView: View {
                     .onSubmit(follow)
                 if model.working { ProgressView().controlSize(.small) }
                 Button("Follow", action: follow).disabled(address.trimmingCharacters(in: .whitespaces).isEmpty || model.working)
+            }
+            DisclosureGroup("From a text with YouTube links", isExpanded: $fromText) {
+                VStack(alignment: .leading, spacing: 8) {
+                    TextEditor(text: $text)
+                        .font(.callout)
+                        .frame(height: 90)
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary))
+                    HStack {
+                        Button("Paste") { text = NSPasteboard.general.string(forType: .string) ?? "" }
+                        Button("Find the channels") { Task { await model.find(in: text) } }
+                            .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.working)
+                        Spacer()
+                        Text("A newsletter, notes, a list of links: the channels of the videos in it are found.").font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let found = model.found {
+                        ForEach(found.channels) { item in
+                            let standing = model.standing(item.channel)
+                            Toggle(isOn: Binding(
+                                get: { model.chosen.contains(item.id) },
+                                set: { if $0 { model.chosen.insert(item.id) } else { model.chosen.remove(item.id) } }
+                            )) {
+                                Text(item.channel.name)
+                                    + Text("  \(item.mentions) in the text" + (standing == .following ? " · already followed" : standing == .muted ? " · muted" : "")).font(.caption).foregroundColor(.secondary)
+                            }
+                            .disabled(standing == .following)
+                        }
+                        HStack {
+                            Button("Follow the \(model.chosen.count) chosen") {
+                                model.followChosen()
+                                if model.problem == nil {
+                                    model.clearFound()
+                                    text = ""
+                                }
+                            }
+                            .disabled(model.chosen.isEmpty)
+                            if found.channels.isEmpty { Text("No channel could be read from it.").font(.caption).foregroundStyle(.secondary) }
+                            if found.unread > 0 { Text("\(found.unread) could not be read.").font(.caption).foregroundStyle(.orange) }
+                            if found.skipped > 0 { Text("\(found.skipped) videos beyond the first \(YouTubeChannels.videoLimit) were not looked at.").font(.caption).foregroundStyle(.orange) }
+                        }
+                    }
+                }
+                .padding(.top, 4)
             }
             if let problem = model.problem {
                 Text(problem).font(.callout).foregroundStyle(.orange).textSelection(.enabled)
@@ -467,7 +513,7 @@ struct VideoChannelsView: View {
                 .foregroundStyle(.secondary)
         }
         .padding(16)
-        .frame(width: 560, height: 520)
+        .frame(width: 600, height: 620)
     }
 
     private func row<Buttons: View>(_ channel: VideoChannel, @ViewBuilder buttons: () -> Buttons) -> some View {

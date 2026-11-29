@@ -8,6 +8,8 @@ import UntypeCore
 enum SharedVideoQueue {
     static let group = "group.com.biks2013.untype"
     static let bookmarkKey = "videos.libraryBookmark"
+    /// A text shared to untype to find channels in (FR-93), until the app takes it.
+    static let channelsTextKey = "channels.sharedText"
 
     static var defaults: UserDefaults? { UserDefaults(suiteName: group) }
 

@@ -48,3 +48,7 @@ VideoConversation                now takes any instruction and toolbox (the per-
 - A video without captions through the agent (its audio is transcribed from the list, on the Mac).
 - Publication dates for topic results; a YouTube Data API key would give them and exact newest-first order.
 - `toolCallCancellation` (Gemini) is ignored: a cancelled call's answer is still sent.
+
+## Addition, 2026-11-29: channels from a text (FR-93)
+
+Request (user): send untype texts that hold references to YouTube videos, so that channels are picked from them and join the followed ones. Built: design, "Channels from a text". Checked with a real note through `untype video-channels` on a scratch library: two videos and two channel addresses gave their two channels (2 references each), a removed video was counted as unread, another site's `v=` address was ignored, `--follow` wrote both and a second run showed them as followed. The Mac sheet's and the iPhone screen's text sections and the share path were compiled, not run.

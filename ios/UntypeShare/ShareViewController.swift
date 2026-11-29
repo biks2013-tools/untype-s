@@ -25,22 +25,30 @@ final class ShareViewController: UIViewController {
         extensionContext?.completeRequest(returningItems: nil)
     }
 
-    /// The first YouTube address among the shared items (a URL, or text holding one).
+    /// The first YouTube address among the shared items (a URL, or text
+    /// holding one), and the whole text when it points to several videos or
+    /// to channels: those can be looked up for channels to follow (FR-93).
     private func findAddress() async {
         let providers = (extensionContext?.inputItems as? [NSExtensionItem] ?? []).flatMap { $0.attachments ?? [] }
+        var all = ""
         for provider in providers {
             for type in [UTType.url, UTType.plainText] where provider.hasItemConformingToTypeIdentifier(type.identifier) {
                 guard let item = try? await provider.loadItem(forTypeIdentifier: type.identifier) else { continue }
-                let text = (item as? URL)?.absoluteString ?? (item as? String) ?? ""
-                for word in text.split(whereSeparator: \.isWhitespace) {
-                    if let id = YouTubeVideo.videoID(from: String(word)) {
-                        await MainActor.run { state.videoID = id }
-                        return
-                    }
-                }
+                all += ((item as? URL)?.absoluteString ?? (item as? String) ?? "") + "\n"
             }
         }
-        await MainActor.run { state.message = "This is not a YouTube video." }
+        let references = YouTubeChannels.references(in: all)
+        let first = references.videos.first ?? all.split(whereSeparator: \.isWhitespace).lazy.compactMap { YouTubeVideo.videoID(from: String($0)) }.first
+        await MainActor.run {
+            state.videoID = first
+            if references.videos.count > 1 || !references.channels.isEmpty {
+                state.channelsText = all
+                state.references = references.videos.count + references.channels.count
+            }
+            if first == nil, state.channelsText == nil {
+                state.message = "This has no YouTube video or channel in it."
+            }
+        }
     }
 }
 
@@ -53,6 +61,9 @@ final class ShareState: ObservableObject {
     @Published var place = SharedVideoQueue.defaults?.string(forKey: "videos.place") ?? "phone"
     @Published var message: String?
     @Published var sent = false
+    /// The shared text, when channels can be looked for in it.
+    @Published var channelsText: String?
+    @Published var references = 0
 }
 
 private struct ShareView: View {
@@ -85,6 +96,20 @@ private struct ShareView: View {
                         Text(state.place == "phone"
                              ? "Open untype: it starts there, from the video's captions (no screenshots)."
                              : "untype on your Mac makes it, with screenshots; it appears in untype → Videos.")
+                    }
+                }
+                if let text = state.channelsText {
+                    Section {
+                        Button {
+                            SharedVideoQueue.defaults?.set(text, forKey: SharedVideoQueue.channelsTextKey)
+                            state.message = "Open untype: Channels shows the channels of this text, to choose which to follow."
+                            state.sent = true
+                        } label: {
+                            Label("Find channels to follow (\(state.references) links)", systemImage: "list.star")
+                        }
+                        .disabled(state.sent)
+                    } footer: {
+                        Text("The channels of the videos and channel links in this text; you choose in untype which to follow.")
                     }
                 }
                 if let message = state.message {

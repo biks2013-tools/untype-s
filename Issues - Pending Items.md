@@ -2,6 +2,12 @@
 
 ## Pending Items
 
+### P2 - Channels from a text with YouTube links (FR-93): built, not released (2026-11-29)
+**Request** (user): send untype texts with references to YouTube videos, to pick channels from and add them to the followed ones. **Done:** core, Mac (Channels… → From a text; `untype video-channels`), iPhone build 14 (Channels → From a text; Share → untype → Find channels to follow); 620 tests; a real note through the command line gave the right channels. **Open:** the Mac sheet, the iPhone screen and the share path have not been run; the Mac needs build 102.
+
+### P2 - A document from a conversation (FR-92, plan-084): built, not released (2026-11-29)
+**Request** (user): a tool that gathers what a conversation found and makes a document from it. **Done:** `write_document` in both kinds of conversation, written by the digests' text model from the turns, the pages read and the transcripts, with times and sources checked; HTML and Word beside the conversation; Mac and iPhone (build 13); 617 tests. Written twice from recorded conversations (agent with OpenAI: 5 sections, 14 time links, 4 source links; one video with Gemini: 7 sections, 21 time links), about 35 s each. **Open:** nobody has asked for one by voice in the apps; no person has reviewed a document's content; the Mac needs build 102; not done: plan-084, "Not done".
+
 ### P2 - The video agent, followed and muted channels (FR-91, plan-083): released in build 101, iPhone build 12; not talked to yet (2026-11-29)
 **Release:** commit `b5e4e50`, Mac build 101 notarized (dmg SHA-256 `23776938969a4dd760e0d71ea241d5eb72cbe46c142fa23016c787d5f4c59a52`), GitHub release `v0.1.0-b101`, cask `0.1.0,101`; it also carries the on-demand microphone and the Talk/End fix of FR-90. `focused_input.ok=true` is still to be confirmed by the user (asked for builds 100 and 101).
 

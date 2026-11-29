@@ -234,3 +234,59 @@ private final class Asked: @unchecked Sendable {
     let player = #"{"playabilityStatus":{"status":"OK"},"videoDetails":{"title":"t","author":"Alpha Talks","channelId":"UCaaaaaaaaaaaaaaaaaaaaaa","lengthSeconds":"60"}}"#
     #expect(try YouTubeVideo.parsePlayer(Data(player.utf8), id: "aaaaaaaaaa1").0.channelID == alpha.id)
 }
+
+// FR-93: channels from a text with YouTube links.
+
+private let newsletter = """
+This week: https://www.youtube.com/watch?v=aaaaaaaaaa1&t=30s and the follow-up (https://youtu.be/aaaaaaaaaa2).
+Also a short, https://www.youtube.com/shorts/bbbbbbbbbb1, the same one again https://youtu.be/aaaaaaaaaa1,
+one that is gone https://www.youtube.com/watch?v=xxxxxxxxxx1, and two channels worth a look:
+https://www.youtube.com/@betalab. and https://youtube.com/channel/UCcccccccccccccccccccccc
+Write to someone@example.com or see https://example.com/watch?v=notyoutube1 for more.
+"""
+
+@Test func aTextsVideosAndChannelsAreFoundEachOnce() {
+    let references = YouTubeChannels.references(in: newsletter)
+    // Only YouTube's own addresses: another site's `v=` is not a video.
+    #expect(references.videos == ["aaaaaaaaaa1", "aaaaaaaaaa2", "bbbbbbbbbb1", "xxxxxxxxxx1"])
+    #expect(references.channels == ["@betalab", "channel/UCcccccccccccccccccccccc"])
+    #expect(YouTubeChannels.references(in: "nothing here, not even @someone").isEmpty)
+}
+
+@Test func theChannelsOfATextComeMostMentionedFirstWithWhatCouldNotBeRead() async {
+    let http: WebSearchTool.HTTP = { request in
+        let path = request.url!.path
+        let id = path.hasPrefix("/@") ? beta.id : "UCcccccccccccccccccccccc"
+        let page = "<link rel=\"canonical\" href=\"https://www.youtube.com/channel/\(id)\"><meta property=\"og:title\" content=\"\(path.hasPrefix("/@") ? "Beta Lab" : "Gamma")\">"
+        return (Data(page.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+    }
+    let found = await YouTubeChannels.channels(mentionedIn: newsletter, http: http) { id in
+        guard id.hasPrefix("a") || id.hasPrefix("b") else {
+            throw VideoDigestError.source("gone")
+        }
+        let channel = id.hasPrefix("a") ? alpha : beta
+        return VideoInfo(id: id, url: "", title: "", channel: channel.name, durationSeconds: 0, description: "", chapters: [], thumbnailURL: "", channelID: channel.id)
+    }
+    // Two videos of Alpha, a short and the page of Beta, the page of Gamma; the removed video unread.
+    #expect(found.channels.map(\.channel.name) == ["Alpha Talks", "Beta Lab", "Gamma"])
+    #expect(found.channels.map(\.mentions) == [2, 2, 1])
+    #expect(found.unread == 1)
+    #expect(found.skipped == 0)
+
+    let many = (0..<45).map { "https://youtu.be/a\(String(format: "%010d", $0))" }.joined(separator: " ")
+    let capped = await YouTubeChannels.channels(mentionedIn: many, http: http) { id in
+        VideoInfo(id: id, url: "", title: "", channel: alpha.name, durationSeconds: 0, description: "", chapters: [], thumbnailURL: "", channelID: alpha.id)
+    }
+    #expect(capped.channels.map(\.mentions) == [40])
+    #expect(capped.skipped == 5)
+}
+
+@MainActor @Test func foundChannelsAreChosenUnlessAlreadyFollowedOrMuted() throws {
+    let folder = try library()
+    defer { try? FileManager.default.removeItem(at: folder) }
+    try VideoChannels.update(folder) { $0.follow(alpha); $0.mute(beta) }
+    let model = VideoChannelsModel(library: folder)
+    #expect(model.standing(alpha) == .following)
+    #expect(model.standing(beta) == .muted)
+    #expect(model.standing(VideoChannel(id: "UCcccccccccccccccccccccc", name: "Gamma")) == .new)
+}

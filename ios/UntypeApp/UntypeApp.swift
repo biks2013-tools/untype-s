@@ -120,6 +120,9 @@ struct RootView: View {
             if videos.processPending(settings: settings) {
                 tab = "videos"
             }
+            if videos.takeSharedChannelsText() {
+                tab = "videos"
+            }
         }
         .onChange(of: meetings.quickStartRequested, initial: true) { _, requested in
             guard requested else {

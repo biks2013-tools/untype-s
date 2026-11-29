@@ -191,6 +191,103 @@ public enum YouTubeChannels {
         throw VideoDigestError.source("Give a channel's address (youtube.com/@name), its handle (@name) or the address of one of its videos.")
     }
 
+    /// What a text says of YouTube: the videos and the channels it points to, each once, in order.
+    public struct References: Sendable, Equatable {
+        public var videos: [String] = []
+        /// `@handle` or `channel/UC…`.
+        public var channels: [String] = []
+        public var isEmpty: Bool { videos.isEmpty && channels.isEmpty }
+    }
+
+    /// A channel a text points to, and how many of its references are of it.
+    public struct Mentioned: Sendable, Equatable, Identifiable {
+        public var channel: VideoChannel
+        public var mentions: Int
+        public var id: String { channel.id }
+    }
+
+    /// The channels found in a text, most mentioned first.
+    public struct Found: Sendable, Equatable {
+        public var channels: [Mentioned] = []
+        /// References whose channel could not be read (a removed video, a page that did not answer).
+        public var unread = 0
+        /// Videos beyond `videoLimit`, not looked at.
+        public var skipped = 0
+    }
+
+    /// The most videos of one text whose details are read (YouTube is asked once per video).
+    public static let videoLimit = 40
+
+    public static func references(in text: String) -> References {
+        var references = References()
+        for id in matches(#"(?:youtube\.com/[^\s<>\"']*?[?&]v=|youtu\.be/|youtube\.com/shorts/|youtube\.com/embed/|youtube\.com/live/)([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])"#, in: text) where !references.videos.contains(id) {
+            references.videos.append(id)
+        }
+        for path in matches(#"youtube\.com/(@[A-Za-z0-9._-]*[A-Za-z0-9_-]|channel/UC[A-Za-z0-9_-]{22})"#, in: text) where !references.channels.contains(path) {
+            references.channels.append(path)
+        }
+        return references
+    }
+
+    /// The channels of the videos and channel addresses a text holds (FR-93).
+    /// Only the videos' details are read, never their captions, four at a time.
+    public static func channels(
+        mentionedIn text: String,
+        http: @escaping WebSearchTool.HTTP = WebSearchTool.live,
+        details: @escaping @Sendable (String) async throws -> VideoInfo = { try await YouTubeVideo.fetch($0).0 }
+    ) async -> Found {
+        let references = references(in: text)
+        var found = Found()
+        found.skipped = max(0, references.videos.count - videoLimit)
+        var lookups: [@Sendable () async -> VideoChannel?] = []
+        for id in references.videos.prefix(videoLimit) {
+            let lookup: @Sendable () async -> VideoChannel? = {
+                guard let video = try? await details(id), let channel = video.channelID else { return nil }
+                return VideoChannel(id: channel, name: video.channel)
+            }
+            lookups.append(lookup)
+        }
+        for path in references.channels {
+            let lookup: @Sendable () async -> VideoChannel? = {
+                try? await resolve("https://www.youtube.com/" + path, http: http, details: details)
+            }
+            lookups.append(lookup)
+        }
+        let all = lookups
+        var resolved = [VideoChannel?](repeating: nil, count: all.count)
+        await withTaskGroup(of: (Int, VideoChannel?).self) { group in
+            var next = 0
+            // Four at a time.
+            while next < min(4, all.count) {
+                let index = next
+                group.addTask { (index, await all[index]()) }
+                next += 1
+            }
+            for await (index, channel) in group {
+                resolved[index] = channel
+                if next < all.count {
+                    let following = next
+                    group.addTask { (following, await all[following]()) }
+                    next += 1
+                }
+            }
+        }
+        for channel in resolved {
+            guard let channel else {
+                found.unread += 1
+                continue
+            }
+            if let index = found.channels.firstIndex(where: { $0.channel.id == channel.id }) {
+                found.channels[index].mentions += 1
+            } else {
+                found.channels.append(Mentioned(channel: channel, mentions: 1))
+            }
+        }
+        // Most mentioned first; the text's order among equals.
+        found.channels = found.channels.enumerated().sorted { $0.element.mentions != $1.element.mentions ? $0.element.mentions > $1.element.mentions : $0.offset < $1.offset }.map(\.element)
+        return found
+    }
+
     static func matches(_ pattern: String, in text: String) -> [String] {
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]) else { return [] }
         return regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { match in
@@ -257,6 +354,52 @@ public final class VideoChannelsModel: ObservableObject {
         } catch {
             problem = error.localizedDescription
         }
+    }
+
+    // MARK: Channels from a text (FR-93)
+
+    /// What the last text held.
+    @Published public private(set) var found: YouTubeChannels.Found?
+    /// The found channels the user wants to follow.
+    @Published public var chosen: Set<String> = []
+
+    public enum Standing { case new, following, muted }
+
+    public func standing(_ channel: VideoChannel) -> Standing {
+        if channels.muted.contains(where: { $0.id == channel.id }) { return .muted }
+        return channels.following.contains(where: { $0.id == channel.id }) ? .following : .new
+    }
+
+    /// Finds the channels a text points to. The new ones are chosen;
+    /// followed ones need nothing, and a muted one is the user's to choose.
+    public func find(in text: String) async {
+        guard !YouTubeChannels.references(in: text).isEmpty else {
+            found = nil
+            problem = "This text has no YouTube address in it (a video's, or a channel's as youtube.com/@name)."
+            return
+        }
+        working = true
+        defer { working = false }
+        problem = nil
+        reload()
+        let result = await YouTubeChannels.channels(mentionedIn: text)
+        found = result
+        chosen = Set(result.channels.map(\.channel).filter { standing($0) == .new }.map(\.id))
+    }
+
+    /// Follows the chosen ones of the found channels.
+    public func followChosen() {
+        guard let found else { return }
+        let picked = found.channels.map(\.channel).filter { chosen.contains($0.id) }
+        change { channels in picked.forEach { channels.follow($0) } }
+        if problem == nil {
+            chosen = []
+        }
+    }
+
+    public func clearFound() {
+        found = nil
+        chosen = []
     }
 
     public func follow(_ channel: VideoChannel) { change { $0.follow(channel) } }

@@ -15,6 +15,11 @@ final class VideoTalkModel: ObservableObject {
     /// An earlier conversation being read.
     @Published var reading: VideoConversationRecord.Saved?
     /// The host's way to transcribe a video for the agent, and to hear that lists changed.
+    /// The documents written from them (FR-92), newest first.
+    @Published private(set) var earlierDocuments: [URL] = []
+    /// The text model that writes documents (the digest's), and whether a Word file is wanted too.
+    var llm: (() throws -> LLMConfig)?
+    var wantsDocx: () -> Bool = { false }
     var transcribe: VideoAgentTools.Transcribe?
     var changed: (@Sendable () -> Void)?
 
@@ -89,6 +94,7 @@ final class VideoTalkModel: ObservableObject {
 
     func loadEarlier() {
         earlier = conversationsFolder.map(VideoConversationRecord.all(in:)) ?? []
+        earlierDocuments = conversationsFolder.map(VideoConversationRecord.documents(in:)) ?? []
     }
 
     private func prepare() {
@@ -117,14 +123,25 @@ final class VideoTalkModel: ObservableObject {
             audio.onLevel = { [weak self] level in
                 Task { @MainActor in self?.level = level }
             }
+            // Without a text model the conversation goes on, without the document tool.
+            var documents: VideoConversationDocuments?
+            if let config = try? llm?() {
+                let docx = wantsDocx()
+                documents = VideoConversationDocuments(llm: { config }, docx: { docx }, written: { [weak self] file in
+                    Task { @MainActor in
+                        NSWorkspace.shared.open(file)
+                        self?.loadEarlier()
+                    }
+                })
+            }
             let conversation: VideoConversation
             if let agentLibrary {
                 guard let transcribe else {
                     throw VideoDigestError.configuration("The agent cannot transcribe videos here.")
                 }
-                conversation = VideoAgent.conversation(library: agentLibrary, settings: settings, audio: audio, changed: changed, transcribe: transcribe)
+                conversation = VideoAgent.conversation(library: agentLibrary, settings: settings, audio: audio, documents: documents, changed: changed, transcribe: transcribe)
             } else if let entry {
-                conversation = try VideoConversation(folder: VideoDigestFolder(url: entry.folder), settings: settings, audio: audio)
+                conversation = try VideoConversation(folder: VideoDigestFolder(url: entry.folder), settings: settings, audio: audio, documents: documents)
             } else {
                 return
             }
@@ -224,13 +241,26 @@ struct VideoConversationView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
             }
-            if !model.isTalking, model.reading == nil, !model.earlier.isEmpty {
-                Menu("Earlier conversations (\(model.earlier.count))") {
-                    ForEach(model.earlier) { saved in
-                        Button("\(saved.record.started.formatted(date: .abbreviated, time: .shortened)) · \(saved.record.turns.count) turns") { model.reading = saved }
+            if !model.isTalking, model.reading == nil, !(model.earlier.isEmpty && model.earlierDocuments.isEmpty) {
+                HStack {
+                    if !model.earlier.isEmpty {
+                        Menu("Earlier conversations (\(model.earlier.count))") {
+                            ForEach(model.earlier) { saved in
+                                Button("\(saved.record.started.formatted(date: .abbreviated, time: .shortened)) · \(saved.record.turns.count) turns") { model.reading = saved }
+                            }
+                        }
+                        .frame(maxWidth: 260)
+                    }
+                    if !model.earlierDocuments.isEmpty {
+                        Menu("Documents (\(model.earlierDocuments.count))") {
+                            ForEach(model.earlierDocuments, id: \.self) { file in
+                                Button(file.deletingPathExtension().lastPathComponent) { NSWorkspace.shared.open(file) }
+                            }
+                        }
+                        .frame(maxWidth: 200)
+                        .help("Documents written from conversations; ask for one while talking (“write a document of what we said”)")
                     }
                 }
-                .frame(maxWidth: 280)
             }
             if let problem = model.problem {
                 HStack(alignment: .top) {

@@ -50,6 +50,16 @@ final class VideoDigestPhone: ObservableObject {
     /// The videos whose transcript is here to talk about (FR-90).
     @Published private(set) var talkable: Set<String> = []
     @Published private(set) var requests: [VideoDigestInboxRequest] = []
+    /// A text shared to untype to find channels in (FR-93): shown in Channels.
+    @Published var sharedChannelsText: String?
+
+    /// Takes the text the share extension left, when there is one.
+    func takeSharedChannelsText() -> Bool {
+        guard let text = SharedVideoQueue.defaults?.string(forKey: SharedVideoQueue.channelsTextKey), !text.isEmpty else { return false }
+        SharedVideoQueue.defaults?.removeObject(forKey: SharedVideoQueue.channelsTextKey)
+        sharedChannelsText = text
+        return true
+    }
 
     var place: Place { Place(rawValue: placeRaw) ?? .phone }
 
@@ -436,8 +446,17 @@ struct VideosView: View {
                     ChannelsView(model: VideoChannelsModel(library: library) {
                         let access = library.startAccessingSecurityScopedResource()
                         return { if access { library.stopAccessingSecurityScopedResource() } }
-                    })
+                    }, shared: model.sharedChannelsText)
                 }
+            }
+            // A text shared to untype for its channels opens Channels on it.
+            .onChange(of: model.sharedChannelsText, initial: true) { _, text in
+                if text != nil, model.library != nil {
+                    channels = true
+                }
+            }
+            .onChange(of: channels) { _, shown in
+                if !shown { model.sharedChannelsText = nil }
             }
         }
     }
@@ -505,7 +524,7 @@ private struct DigestReader: View {
     }
 }
 
-private struct WebPage: UIViewRepresentable {
+struct WebPage: UIViewRepresentable {
     let file: URL
     let root: URL?
 
@@ -526,13 +545,64 @@ private struct WebPage: UIViewRepresentable {
 /// The followed and muted channels and the topics (FR-91).
 struct ChannelsView: View {
     @StateObject var model: VideoChannelsModel
+    /// A text shared to untype: its channels are looked for at once.
+    var shared: String?
     @Environment(\.dismiss) private var dismiss
     @State private var address = ""
     @State private var topic = ""
+    @State private var text = ""
 
     var body: some View {
         NavigationStack {
             List {
+                Section {
+                    TextField("A text with YouTube links", text: $text, axis: .vertical)
+                        .lineLimit(2...5)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button {
+                        text = UIPasteboard.general.string ?? ""
+                    } label: { Label("Paste", systemImage: "doc.on.clipboard") }
+                    Button {
+                        Task { await model.find(in: text) }
+                    } label: {
+                        HStack {
+                            Text("Find the channels")
+                            if model.working { Spacer(); ProgressView() }
+                        }
+                    }
+                    .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.working)
+                    if let found = model.found {
+                        ForEach(found.channels) { item in
+                            let standing = model.standing(item.channel)
+                            Toggle(isOn: Binding(
+                                get: { model.chosen.contains(item.id) },
+                                set: { if $0 { model.chosen.insert(item.id) } else { model.chosen.remove(item.id) } }
+                            )) {
+                                VStack(alignment: .leading) {
+                                    Text(item.channel.name)
+                                    Text("\(item.mentions) in the text" + (standing == .following ? " · already followed" : standing == .muted ? " · muted" : "")).font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                            .disabled(standing == .following)
+                        }
+                        Button("Follow the \(model.chosen.count) chosen") {
+                            model.followChosen()
+                            if model.problem == nil {
+                                model.clearFound()
+                                text = ""
+                            }
+                        }
+                        .disabled(model.chosen.isEmpty)
+                        if found.channels.isEmpty { Text("No channel could be read from it.").font(.footnote).foregroundStyle(.secondary) }
+                        if found.unread > 0 { Text("\(found.unread) could not be read.").font(.footnote).foregroundStyle(.orange) }
+                        if found.skipped > 0 { Text("\(found.skipped) videos beyond the first \(YouTubeChannels.videoLimit) were not looked at.").font(.footnote).foregroundStyle(.orange) }
+                    }
+                } header: {
+                    Text("From a text")
+                } footer: {
+                    Text("A newsletter, notes, a list of links: the channels of the videos in it are found, and you choose which to follow. You can also share a text to untype from another app.")
+                }
                 Section {
                     TextField("Channel address, @handle or a video's address", text: $address)
                         .textInputAutocapitalization(.never)
@@ -589,6 +659,12 @@ struct ChannelsView: View {
             }
             .navigationTitle("Channels")
             .navigationBarTitleDisplayMode(.inline)
+            .task {
+                if let shared, text.isEmpty {
+                    text = shared
+                    await model.find(in: shared)
+                }
+            }
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
             .refreshable { model.reload() }
         }

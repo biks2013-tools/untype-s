@@ -61,6 +61,9 @@ public struct UntypeCommand {
         if argv.first == "video-agent" {
             return await videoAgent(Array(argv.dropFirst()))
         }
+        if argv.first == "video-channels" {
+            return await videoChannels(Array(argv.dropFirst()))
+        }
         #endif
         if argv.first == "ui" {
             do {
@@ -284,7 +287,7 @@ extension UntypeCommand {
     }
 
     static let videoTalkUsage = """
-    usage: untype video-talk <video folder> [--provider gemini|openai] [--audio-file <file> --seconds <n>]
+    usage: untype video-talk <video folder> [--provider gemini|openai] [--llm-provider <provider> --llm-model <model>] [--audio-file <file> --seconds <n>]
 
     Talks about a video of the library with a speech-to-speech model that has its transcript and a web search.
     Speak after "listening"; press Return to end. The conversation is saved in the video's folder.
@@ -292,6 +295,7 @@ extension UntypeCommand {
     (UNTYPE_VIDEO_TALK_GEMINI_MODEL with GOOGLE_API_KEY, or UNTYPE_VIDEO_TALK_OPENAI_MODEL and
     UNTYPE_VIDEO_TALK_OPENAI_TRANSCRIPTION_MODEL with OPENAI_API_KEY), TAVILY_API_KEY, UNTYPE_WEB_SEARCH_RESULTS,
     UNTYPE_WEB_SEARCH_CONTENTS, UNTYPE_WEB_SEARCH_CONTENT_CHARACTERS.
+    --llm-provider, --llm-model: the text model that writes a document from the conversation when asked for one ("write a document of what we said").
     --audio-file: a recorded question (PCM16 mono, 24 kHz) in place of the microphone, for --seconds seconds; nothing is played.
 
     """
@@ -302,6 +306,7 @@ extension UntypeCommand {
         var provider: LiveVoiceProvider?
         var audioFile: String?
         var seconds: Double?
+        var llmArguments = ["--refine"]
         var index = 0
         func value() -> String? {
             index += 1
@@ -317,6 +322,9 @@ extension UntypeCommand {
                 provider = given
             case "--audio-file": audioFile = value()
             case "--seconds": seconds = value().flatMap(Double.init)
+            case "--llm-provider", "--llm-model":
+                let flag = argv[index]
+                if let given = value() { llmArguments += [flag, given] }
             default:
                 if folder == nil, !argv[index].hasPrefix("--") { folder = argv[index] } else {
                     stderr.write(Self.videoTalkUsage)
@@ -337,8 +345,13 @@ extension UntypeCommand {
             } else {
                 audio = LiveVoiceMacAudio()
             }
-            let conversation = try await MainActor.run {
-                let conversation = try VideoConversation(folder: VideoDigestFolder(url: URL(fileURLWithPath: (folder as NSString).expandingTildeInPath)), settings: settings, audio: audio)
+            var documents: VideoConversationDocuments?
+            if llmArguments.count > 1 {
+                let llm = try ConfigResolver(requireProtocolOutputForHybrid: false).resolve(argv: llmArguments).llm
+                documents = VideoConversationDocuments(llm: { llm }, docx: { true }, written: { file in FileHandle.standardError.write(Data("… document: \(file.path)\n".utf8)) })
+            }
+            let conversation = try await MainActor.run { [documents] in
+                let conversation = try VideoConversation(folder: VideoDigestFolder(url: URL(fileURLWithPath: (folder as NSString).expandingTildeInPath)), settings: settings, audio: audio, documents: documents)
                 conversation.onEvent = { line in FileHandle.standardError.write(Data("… \(line)\n".utf8)) }
                 return conversation
             }
@@ -450,7 +463,8 @@ extension UntypeCommand {
             let fileAudio = recordings.isEmpty ? nil : LiveVoiceFileAudio()
             let audio: LiveVoiceAudio = fileAudio ?? LiveVoiceMacAudio()
             let conversation = await MainActor.run {
-                let conversation = VideoAgent.conversation(library: library, settings: settings, audio: audio) { url in
+                let documents = VideoConversationDocuments(llm: { config.llm }, docx: { true }, written: { file in FileHandle.standardError.write(Data("… document: \(file.path)\n".utf8)) })
+                let conversation = VideoAgent.conversation(library: library, settings: settings, audio: audio, documents: documents) { url in
                     try await pipeline.transcribe(VideoDigestRequest(url: url, language: nil, docx: false, output: .digest), library: library, progress: { _ in }).url
                 }
                 conversation.onEvent = { line in FileHandle.standardError.write(Data("… \(line)\n".utf8)) }
@@ -497,6 +511,73 @@ extension UntypeCommand {
             return fail(error)
         } catch {
             stderr.write("video-agent: \(error.localizedDescription)\n")
+            return ExitCode.unknown.rawValue
+        }
+    }
+
+    static let videoChannelsUsage = """
+    usage: untype video-channels [--follow] [--library <folder>] <text file | ->
+
+    Finds the YouTube channels a text points to (the channels of the videos in it, and channel addresses as
+    youtube.com/@name) and prints them, most mentioned first, with whether each is already followed or muted.
+    --follow: follows the new ones (muted channels stay muted). "-" reads the text from standard input.
+    --library: another library folder than UNTYPE_VIDEO_LIBRARY.
+
+    """
+
+    /// `untype video-channels …`: channels to follow from a text (FR-93).
+    func videoChannels(_ argv: [String]) async -> Int32 {
+        var follow = false
+        var libraryPath: String?
+        var source: String?
+        var index = 0
+        while index < argv.count {
+            switch argv[index] {
+            case "--follow": follow = true
+            case "--library":
+                index += 1
+                libraryPath = index < argv.count ? argv[index] : nil
+            default:
+                if source == nil, argv[index] == "-" || !argv[index].hasPrefix("--") { source = argv[index] } else {
+                    stderr.write(Self.videoChannelsUsage)
+                    return ExitCode.configuration.rawValue
+                }
+            }
+            index += 1
+        }
+        guard let source else {
+            stderr.write(Self.videoChannelsUsage)
+            return ExitCode.configuration.rawValue
+        }
+        do {
+            let library = try libraryPath.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) } ?? VideoDigestMacSettings.load(try MeetingAssistantSettings.environment()).library
+            let text = source == "-"
+                ? String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self)
+                : try String(contentsOf: URL(fileURLWithPath: (source as NSString).expandingTildeInPath), encoding: .utf8)
+            guard !YouTubeChannels.references(in: text).isEmpty else {
+                stderr.write("video-channels: the text has no YouTube address in it.\n")
+                return ExitCode.configuration.rawValue
+            }
+            let found = await YouTubeChannels.channels(mentionedIn: text)
+            let before = try VideoChannels.load(library)
+            var new: [VideoChannel] = []
+            for item in found.channels {
+                let standing = before.isMuted(item.channel.id) ? "muted" : before.following.contains { $0.id == item.channel.id } ? "followed" : "new"
+                if standing == "new" { new.append(item.channel) }
+                stdout.write("\(item.mentions)\t\(standing)\t\(item.channel.name)\thttps://www.youtube.com/channel/\(item.channel.id)\n")
+            }
+            if found.unread > 0 { stderr.write("… \(found.unread) could not be read\n") }
+            if found.skipped > 0 { stderr.write("… \(found.skipped) videos beyond the first \(YouTubeChannels.videoLimit) were not looked at\n") }
+            if follow, !new.isEmpty {
+                try FileManager.default.createDirectory(at: library, withIntermediateDirectories: true)
+                let after = try VideoChannels.update(library) { channels in new.forEach { channels.follow($0) } }
+                stderr.write("… \(new.count) followed; \(after.following.count) channels are followed now\n")
+            }
+            return ExitCode.success.rawValue
+        } catch let error as UntypeError {
+            return fail(error)
+        } catch {
+            stderr.write("video-channels: \(error.localizedDescription)\n")
             return ExitCode.unknown.rawValue
         }
     }
