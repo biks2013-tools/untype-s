@@ -2,6 +2,12 @@
 
 ## Pending Items
 
+### P2 - Talking about a video (FR-90, plan-082): step 1 built, not released, not heard by a person (2026-11-29)
+**Request** (user): a real-time spoken conversation about a video with Gemini Live or OpenAI Realtime, with a web search tool, on the Mac and the iPhone; later a tool that writes a document from the conversation. **Done (step 1):** shared code, Mac window, `untype video-talk`; 605 tests pass; the iPhone app compiles. A recorded Greek question went through the Swift code with both models (heard, searched the web, answered in Greek, saved). **Open:** (a) nobody has talked to it through a loudspeaker and microphone: echo removal, interruption and the delay are unknown until the user tries `untype video-talk <folder>` from a terminal; (b) the settings are not in the user's `.env` yet (`UNTYPE_VIDEO_TALK_*`, `TAVILY_API_KEY`, `UNTYPE_WEB_SEARCH_*`: configuration guide); (c) a 15-minute Gemini session (reconnection) was not run; (d) step 2, the iPhone; (e) step 3, the document tool; (f) a search-in-transcript tool for videos above about 100 000 tokens.
+
+### P3 - Deleting a video from the library (FR-89): built, not released (2026-11-29)
+**Request** (user): delete videos digested or transcribed by mistake, so they do not stay in the library taking space. **Done:** `VideoDigestEntry.delete()`/`size`; Mac window: trash button and the row's menu ("Delete…"), confirmation with the size, to the Trash (checked on a test folder in iCloud Drive: it went to iCloud's `.Trash`); iPhone: swipe → Delete, confirmation, deleted from iCloud Drive. 597 tests; iOS compiled for the simulator. **Pending:** Mac build and iPhone install; the user's check.
+
 ### P2 - Video full transcript (FR-88): released in build 99, iPhone build 7 installed (2026-11-29)
 **Request** (user): on the Mac and the iPhone, a video can give its full transcript as well as, or instead of, the digest: punctuated, in sections with notes, but with nothing of the transcribed content missing. Decisions: punctuation with a word check; Digest / Full transcript / Both, and adding the other one to a finished video. FR-88, plan-081, design "Full transcript".
 

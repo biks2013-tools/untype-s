@@ -1,0 +1,500 @@
+import Combine
+import Foundation
+
+// Talking about a video with a speech-to-speech model (FR-90, plan-082):
+// the model has the video's transcript and a web search; the conversation
+// is kept in the video's folder.
+
+/// The conversation's settings. None has a default: a missing one is named.
+public struct VideoConversationSettings: Sendable, Equatable {
+    public static let providerKey = "UNTYPE_VIDEO_TALK_PROVIDER"
+    public static let geminiModelKey = "UNTYPE_VIDEO_TALK_GEMINI_MODEL"
+    public static let openAIModelKey = "UNTYPE_VIDEO_TALK_OPENAI_MODEL"
+    public static let openAITranscriptionKey = "UNTYPE_VIDEO_TALK_OPENAI_TRANSCRIPTION_MODEL"
+    public static let geminiKeyKey = "GOOGLE_API_KEY"
+    public static let openAIKeyKey = "OPENAI_API_KEY"
+
+    public var provider: LiveVoiceProvider
+    public var model: String
+    public var apiKey: String
+    /// OpenAI: the model that writes down what the user said.
+    public var transcriptionModel: String?
+    public var searchKey: String
+    public var search: WebSearchSettings
+
+    /// The provider the user chose, when one is set and known.
+    public static func provider(in environment: [String: String]) -> LiveVoiceProvider? {
+        environment[providerKey].flatMap { LiveVoiceProvider(rawValue: $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) }
+    }
+
+    /// `provider`: the one chosen in the window; nil reads `UNTYPE_VIDEO_TALK_PROVIDER`.
+    public static func load(_ environment: [String: String], provider chosen: LiveVoiceProvider? = nil) throws -> VideoConversationSettings {
+        var missing: [String] = []
+        func value(_ key: String) -> String {
+            guard let raw = environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+                missing.append(key)
+                return ""
+            }
+            return raw
+        }
+        var provider = chosen
+        if provider == nil {
+            let raw = value(providerKey)
+            provider = LiveVoiceProvider(rawValue: raw.lowercased())
+            if provider == nil, !raw.isEmpty {
+                throw VideoDigestError.configuration("\(providerKey) must be gemini or openai, not “\(raw)”.")
+            }
+        }
+        var model = "", apiKey = "", transcription: String?
+        switch provider {
+        case .gemini:
+            model = value(geminiModelKey)
+            apiKey = value(geminiKeyKey)
+        case .openai:
+            model = value(openAIModelKey)
+            transcription = value(openAITranscriptionKey)
+            apiKey = value(openAIKeyKey)
+        case nil:
+            break
+        }
+        let searchKey = value(WebSearchSettings.keyKey)
+        let search = try WebSearchSettings.load(environment, missing: &missing)
+        guard let provider, let search, missing.isEmpty else {
+            throw VideoDigestError.configuration("Talking about a video needs these settings in ~/.tool-agents/untype/.env: \(missing.joined(separator: ", ")). (What each one is: docs/design/configuration-guide.md, “Talking about a video”.)")
+        }
+        return VideoConversationSettings(provider: provider, model: model, apiKey: apiKey, transcriptionModel: transcription, searchKey: searchKey, search: search)
+    }
+}
+
+/// What the model is told: how to talk, and the whole transcript.
+public enum VideoConversationContext {
+    /// Both models take 128,000 tokens; the rest is left for the conversation and the web pages.
+    public static let tokenLimit = 100_000
+
+    /// About how many tokens a text is. Measured 2026-11-29: an English
+    /// transcript of 68,023 characters was 22,877 tokens (3 bytes a token);
+    /// Greek is two bytes a letter, so the same division holds roughly.
+    public static func estimatedTokens(_ text: String) -> Int {
+        text.utf8.count / 3
+    }
+
+    /// The transcript in lines of about 30 s: `[12:05] words`, with the
+    /// speaker when more than one speaks.
+    public static func transcript(_ segments: [MeetingSegment]) -> String {
+        let lines = VideoTranscriptEditing.lines(segments)
+        let speakers = Set(lines.map(\.speaker)).count > 1
+        return lines.map { line in
+            let speaker = speakers ? line.speaker.map { "(Speaker \($0)) " } ?? "" : ""
+            return "[\(VideoDigestTime.label(line.start))] \(speaker)\(line.text)"
+        }.joined(separator: "\n")
+    }
+
+    public static func instruction(title: String, transcript: String, tools: [LiveVoiceTool]) -> String {
+        var lines = [
+            "You discuss a video with the user, by voice.",
+            "Answer in the language the user speaks (Greek when they speak Greek), even though the transcript may be in another language.",
+            "Base every answer on the transcript below; when the transcript does not cover the question, say so, and then you may add what you know, marked as your own.",
+            "When it helps, say at which minute of the video something is said (the times are in brackets).",
+            "Keep answers short, as in a conversation, unless the user asks for detail."
+        ]
+        if tools.contains(where: { $0.name == "web_search" }) {
+            lines.append("For what the transcript does not cover, or when the user asks you to look something up, use web_search (and web_page for a listed result whose content you still need). Say in a few words that you are searching before you call it, and say which site an answer comes from.")
+        }
+        lines += ["", "VIDEO: \(title)", "TRANSCRIPT", transcript]
+        return lines.joined(separator: "\n")
+    }
+
+    /// The instruction for a video's folder. Refuses a video without a
+    /// transcript on this device and one too long for the models.
+    public static func instruction(for folder: VideoDigestFolder, tools: [LiveVoiceTool]) throws -> (title: String, instruction: String) {
+        let segments = VideoDigestPipeline.readSegments(folder)
+        guard !segments.isEmpty else {
+            try? FileManager.default.startDownloadingUbiquitousItem(at: folder.segments)
+            throw VideoDigestError.noTranscript("This video's transcript is not on this device (yet).")
+        }
+        let job = try? VideoDigestPipeline.job(folder)
+        let title = job?.video?.title ?? folder.url.lastPathComponent
+        let text = instruction(title: title, transcript: transcript(segments), tools: tools)
+        let tokens = estimatedTokens(text)
+        guard tokens <= tokenLimit else {
+            throw VideoDigestError.noTranscript("This video's transcript is too long for a spoken conversation: about \(tokens.formatted()) tokens, and the models take \(tokenLimit.formatted()) with room left for the conversation.")
+        }
+        return (title, text)
+    }
+}
+
+public struct VideoConversationTurn: Codable, Sendable, Equatable, Identifiable {
+    public enum Role: String, Codable, Sendable {
+        case user, model, tool
+    }
+
+    public var id: Int
+    public var role: Role
+    public var text: String
+    public var at: Date
+}
+
+/// A conversation as it is kept: `<stem>.conversations/<start>.json`.
+public struct VideoConversationRecord: Codable, Sendable, Equatable {
+    public var provider: LiveVoiceProvider
+    public var model: String
+    public var started: Date
+    public var turns: [VideoConversationTurn]
+}
+
+extension VideoDigestFolder {
+    /// The spoken conversations about the video, one file each (FR-90).
+    public var conversations: URL { file(".conversations") }
+}
+
+/// The microphone and the loudspeaker of a conversation.
+public protocol LiveVoiceAudio: AnyObject, Sendable {
+    /// Starts capturing; `microphone` gets PCM16 mono at `LiveVoice.sampleRate`.
+    func start(microphone: @escaping @Sendable (Data) -> Void) async throws
+    /// Plays the model's speech (PCM16 mono at `LiveVoice.sampleRate`), after what is queued.
+    func play(_ pcm: Data, item: String?)
+    /// Stops the playback and drops what is queued. Gives the answer that
+    /// was playing and how much of it was heard.
+    func interrupt() -> (item: String?, playedMilliseconds: Int)
+    func stop() async
+    /// The model gets silence in place of the microphone.
+    var isMuted: Bool { get set }
+}
+
+/// One spoken conversation about a video.
+@MainActor
+public final class VideoConversation: ObservableObject {
+    public enum State: Equatable, Sendable {
+        case idle
+        case connecting
+        case listening
+        case ended(String?)
+    }
+
+    @Published public private(set) var state: State = .idle
+    @Published public private(set) var turns: [VideoConversationTurn] = []
+    /// What went wrong on the way, when something did.
+    @Published public private(set) var notice: String?
+    @Published public var muted = false {
+        didSet { audio.isMuted = muted || dictating }
+    }
+
+    /// The user is dictating with untype: the model must not hear it.
+    /// Its microphone would also hear the model, so the model stops talking
+    /// and what it says meanwhile is not played.
+    public var dictating = false {
+        didSet {
+            audio.isMuted = muted || dictating
+            if dictating, !oldValue {
+                stopPlayback()
+            }
+        }
+    }
+
+    public let title: String
+    public let settings: VideoConversationSettings
+    /// Counts and times only: never what was said or searched.
+    public var onEvent: (String) -> Void = { _ in }
+
+    private let folder: VideoDigestFolder
+    private let instruction: String
+    private let audio: LiveVoiceAudio
+    private let search: WebSearchTool
+    private let urlSession: URLSession
+    private let started = Date()
+    private let current = SessionBox()
+    private var resumeHandle: String?
+    private var reconnects = 0
+    private var endedByUser = false
+    private var openUser: Int?
+    private var openModel: Int?
+    private var userTurns: [String: Int] = [:]
+    private var speechEndedAt: Date?
+    /// The answer the user cut off: its late audio is not played.
+    private var cutOff: String?
+    private var answers = 0
+    private var toolCalls = 0
+
+    /// Throws when the video has no transcript here or it is too long.
+    public init(folder: VideoDigestFolder, settings: VideoConversationSettings, audio: LiveVoiceAudio, searchHTTP: @escaping WebSearchTool.HTTP = WebSearchTool.live, urlSession: URLSession = .shared) throws {
+        self.folder = folder
+        self.settings = settings
+        self.audio = audio
+        self.urlSession = urlSession
+        search = WebSearchTool(apiKey: settings.searchKey, settings: settings.search, http: searchHTTP)
+        (title, instruction) = try VideoConversationContext.instruction(for: folder, tools: WebSearchTool.tools)
+    }
+
+    /// The search's numbers, changeable while talking.
+    public var searchSettings: WebSearchSettings {
+        get { search.settings }
+        set { search.settings = newValue }
+    }
+
+    public func start() async {
+        guard state == .idle else {
+            return
+        }
+        state = .connecting
+        do {
+            let current = self.current
+            try await audio.start { pcm in current.session?.send(audio: pcm) }
+        } catch {
+            state = .ended(error.localizedDescription)
+            return
+        }
+        onEvent("video talk: started with \(settings.provider.rawValue), about \(VideoConversationContext.estimatedTokens(instruction)) tokens of transcript")
+        connect()
+    }
+
+    public func end() {
+        guard !endedByUser else {
+            return
+        }
+        endedByUser = true
+        current.session?.close()
+        finish(nil)
+    }
+
+    private func connect() {
+        let session = LiveVoiceSession(
+            .init(provider: settings.provider, model: settings.model, apiKey: settings.apiKey, transcriptionModel: settings.transcriptionModel, instruction: instruction, tools: WebSearchTool.tools, resumeHandle: resumeHandle),
+            urlSession: urlSession
+        )
+        current.session = session
+        Task { [weak self] in
+            for await event in session.events() {
+                await self?.handle(event, from: session)
+            }
+        }
+    }
+
+    private func handle(_ event: LiveVoiceEvent, from session: LiveVoiceSession) {
+        guard session === current.session else {
+            return
+        }
+        switch event {
+        case .ready:
+            state = .listening
+        case .userSpeechStarted, .interrupted:
+            stopPlayback()
+        case .userSpeechEnded:
+            speechEndedAt = Date()
+        case .userTurn(let id):
+            userTurns[id] = add(.user, "")
+            openModel = nil
+        case .userText(let text, let id, let replaces):
+            let index: Int
+            if let id {
+                index = userTurns[id] ?? add(.user, "")
+                userTurns[id] = index
+            } else {
+                index = openUser ?? add(.user, "")
+                openUser = index
+                openModel = nil
+            }
+            turns[index].text = replaces ? text : turns[index].text + text
+        case .modelText(let text):
+            let index = openModel ?? add(.model, "")
+            openModel = index
+            openUser = nil
+            turns[index].text += text
+        case .audio(let pcm, let item):
+            if let since = speechEndedAt {
+                speechEndedAt = nil
+                answers += 1
+                onEvent("video talk: answer \(answers) began \(Int(Date().timeIntervalSince(since) * 1000)) ms after the question ended")
+            }
+            // Not while the user dictates, and not the rest of an answer that was cut off.
+            if !dictating, item == nil || item != cutOff {
+                audio.play(pcm, item: item)
+            }
+        case .turnComplete:
+            openUser = nil
+            openModel = nil
+            save()
+        case .toolCalls(let calls):
+            openModel = nil
+            run(calls, on: session)
+        case .resumeHandle(let handle):
+            resumeHandle = handle
+        case .goingAway:
+            // Gemini ends a connection after some minutes: go on in a new one.
+            if resumeHandle != nil {
+                reconnect()
+            }
+        case .failure(let message):
+            notice = message
+            onEvent("video talk: the model reported an error")
+        case .closed(let reason):
+            guard !endedByUser else {
+                return
+            }
+            if settings.provider == .gemini, resumeHandle != nil, state == .listening, reconnects < 8 {
+                reconnect()
+            } else {
+                finish(reason)
+            }
+        }
+    }
+
+    /// Stops the model's voice and drops what is queued. OpenAI leaves the
+    /// playback to the app, so it is told how much of the answer was heard.
+    private func stopPlayback() {
+        let played = audio.interrupt()
+        if let item = played.item {
+            cutOff = item
+            current.session?.interrupted(item: item, playedMilliseconds: played.playedMilliseconds)
+        }
+        openModel = nil
+    }
+
+    private func reconnect() {
+        reconnects += 1
+        onEvent("video talk: reconnecting (\(reconnects))")
+        let old = current.session
+        connect()
+        old?.close()
+    }
+
+    private func run(_ calls: [LiveVoiceToolCall], on session: LiveVoiceSession) {
+        let entries = calls.map { ($0, add(.tool, "\($0.name) \($0.arguments)")) }
+        Task { [weak self, search] in
+            var results: [(call: LiveVoiceToolCall, output: String)] = []
+            for (call, index) in entries {
+                let began = Date()
+                let output = await search.run(name: call.name, arguments: call.arguments)
+                results.append((call, output))
+                self?.finished(call, output: output, turn: index, seconds: Date().timeIntervalSince(began))
+            }
+            session.send(toolResults: results)
+        }
+    }
+
+    private func finished(_ call: LiveVoiceToolCall, output: String, turn index: Int, seconds: TimeInterval) {
+        toolCalls += 1
+        onEvent("video talk: \(call.name) took \(Int(seconds * 1000)) ms, \(output.count) characters")
+        turns[index].text += "\n" + Self.summary(of: output)
+        save()
+    }
+
+    /// What a tool gave back, for the list of turns: the results' titles and
+    /// addresses and how much content came, not the content.
+    static func summary(of output: String) -> String {
+        guard let object = (try? JSONSerialization.jsonObject(with: Data(output.utf8))) as? [String: Any] else {
+            return "\(output.count) characters"
+        }
+        if let error = object["error"] as? String {
+            return "Failed: \(error)"
+        }
+        if let results = object["results"] as? [[String: Any]] {
+            return results.map { result in
+                let content = (result["content"] as? String).map { " [content: \($0.count.formatted()) characters]" } ?? ""
+                return "\(result["number"] as? Int ?? 0). \(result["title"] as? String ?? "") — \(result["url"] as? String ?? "")\(content)"
+            }.joined(separator: "\n")
+        }
+        if let content = object["content"] as? String {
+            return "\(object["url"] as? String ?? "") [content: \(content.count.formatted()) characters]"
+        }
+        return "\(output.count) characters"
+    }
+
+    private func add(_ role: VideoConversationTurn.Role, _ text: String) -> Int {
+        turns.append(VideoConversationTurn(id: turns.count, role: role, text: text, at: Date()))
+        return turns.count - 1
+    }
+
+    private func finish(_ reason: String?) {
+        state = .ended(reason)
+        current.session = nil
+        let audio = self.audio
+        Task { await audio.stop() }
+        save()
+        onEvent("video talk: ended after \(Int(Date().timeIntervalSince(started))) s, \(answers) answers, \(toolCalls) tool calls\(reason == nil ? "" : " (closed by the service)")")
+    }
+
+    /// Where this conversation is kept.
+    public var file: URL {
+        folder.conversations.appendingPathComponent(Self.stamp.string(from: started) + ".json")
+    }
+
+    private static let stamp: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd-HH-mm-ss"
+        return formatter
+    }()
+
+    private func save() {
+        let said = turns.filter { !$0.text.isEmpty }
+        guard !said.isEmpty else {
+            return
+        }
+        do {
+            try FileManager.default.createDirectory(at: folder.conversations, withIntermediateDirectories: true)
+            let record = VideoConversationRecord(provider: settings.provider, model: settings.model, started: started, turns: said)
+            try VideoDigestInbox.encoder.encode(record).write(to: file, options: .atomic)
+        } catch {
+            notice = "The conversation could not be saved: \(error.localizedDescription)"
+        }
+    }
+}
+
+/// The connection in use, read from the microphone's thread.
+private final class SessionBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: LiveVoiceSession?
+
+    var session: LiveVoiceSession? {
+        get { lock.withLock { value } }
+        set { lock.withLock { value = newValue } }
+    }
+}
+
+/// A recorded question in place of the microphone, for checks without one
+/// (`untype video-talk --audio-file`): the file once, at the pace it was
+/// spoken, then silence. What the model says is counted, not played.
+public final class LiveVoiceFileAudio: LiveVoiceAudio, @unchecked Sendable {
+    private let pcm: Data
+    private let lock = NSLock()
+    private var feeding: Task<Void, Never>?
+    private var played = 0
+    public var isMuted = false
+
+    /// `pcm`: PCM16 mono at `LiveVoice.sampleRate`.
+    public init(pcm: Data) {
+        self.pcm = pcm
+    }
+
+    /// Seconds of the model's speech received.
+    public var secondsPlayed: Double {
+        Double(lock.withLock { played }) / Double(LiveVoice.sampleRate * 2)
+    }
+
+    public func start(microphone: @escaping @Sendable (Data) -> Void) async throws {
+        let pcm = self.pcm
+        let chunk = LiveVoice.sampleRate * 2 / 10
+        feeding = Task {
+            // The connection needs a moment before audio is accepted.
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            var offset = 0
+            while !Task.isCancelled {
+                microphone(offset < pcm.count ? pcm.subdata(in: offset..<min(pcm.count, offset + chunk)) : Data(count: chunk))
+                offset += chunk
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+        }
+    }
+
+    public func play(_ pcm: Data, item: String?) {
+        lock.withLock { played += pcm.count }
+    }
+
+    public func interrupt() -> (item: String?, playedMilliseconds: Int) {
+        (nil, 0)
+    }
+
+    public func stop() async {
+        feeding?.cancel()
+    }
+}

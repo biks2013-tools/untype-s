@@ -135,3 +135,12 @@ private var part: [VideoTranscriptLine] { VideoTranscriptEditing.lines(segments)
     #expect(turns.flatMap(VideoTranscriptEditing.words) == VideoTranscriptEditing.words(text).filter { $0 != ">>" })
     #expect(VideoTranscriptDocument.turns("No marks here.") == ["No marks here."])
 }
+
+@Test func aVideoFolderSizeCountsEveryFileInIt() throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("untype-size-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    try FileManager.default.createDirectory(at: folder.appendingPathComponent("screenshots"), withIntermediateDirectories: true)
+    try Data(count: 10_000).write(to: folder.appendingPathComponent("a.m4a"))
+    try Data(count: 5_000).write(to: folder.appendingPathComponent("screenshots/01.jpg"))
+    #expect(VideoDigestEntry.size(of: folder) >= 15_000)
+}

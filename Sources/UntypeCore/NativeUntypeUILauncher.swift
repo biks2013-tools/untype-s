@@ -389,6 +389,8 @@ final class UntypeUIModel: ObservableObject {
     @Published var hotkeyPressed = false {
         didSet {
             updateMeetingMicrophoneMute()
+            // A spoken conversation about a video must not hear the dictation (FR-90).
+            videoDigest.dictating = hotkeyPressed
             if hotkeyPressed != oldValue {
                 updateOutputVolumeDuck()
             }

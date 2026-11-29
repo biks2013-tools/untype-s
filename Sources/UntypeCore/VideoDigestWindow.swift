@@ -28,8 +28,24 @@ public final class VideoDigestModel: ObservableObject {
     /// `adding`: an output to add to the folder being resumed (`request.docx`: with a Word document).
     private var queue: [(VideoDigestRequest, inbox: (VideoDigestInboxRequest, URL)?, resume: URL?, adding: VideoDigestOutput?)] = []
     private var timer: Timer?
+    /// The window where a video is talked about (FR-90), made when first used.
+    private var talkWindow: VideoConversationWindowController?
 
     public init() {}
+
+    /// Opens the conversation window on a video.
+    public func talk(about entry: VideoDigestEntry) {
+        let window = talkWindow ?? VideoConversationWindowController()
+        talkWindow = window
+        window.model.onEvent = onEvent
+        window.model.dictating = dictating
+        window.show(entry)
+    }
+
+    /// The user is dictating with untype: a conversation's model must not hear it.
+    public var dictating = false {
+        didSet { talkWindow?.model.dictating = dictating }
+    }
 
     private func settings() throws -> VideoDigestMacSettings {
         try VideoDigestMacSettings.load(MeetingAssistantSettings.environment())
@@ -73,6 +89,23 @@ public final class VideoDigestModel: ObservableObject {
     public func resume(_ entry: VideoDigestEntry) {
         guard let job = try? VideoDigestPipeline.job(VideoDigestFolder(url: entry.folder)) else { return }
         enqueue(job.request, inbox: nil, resume: entry.folder)
+    }
+
+    /// Removes a video from the library (to the Trash).
+    public func delete(_ entry: VideoDigestEntry) {
+        // A conversation about it would write into the deleted folder.
+        if talkWindow?.model.entry?.id == entry.id {
+            talkWindow?.model.end()
+        }
+        do {
+            try entry.delete()
+            onEvent("diagnostic.info: [untype] video digest: a video was moved to the Trash")
+        } catch {
+            problem = error.localizedDescription
+        }
+        if let settings = try? settings() {
+            entries = VideoDigestEntry.all(in: settings.library)
+        }
     }
 
     /// Makes the full transcript of a digested video, or the digest of a transcribed one.
@@ -155,6 +188,7 @@ public final class VideoDigestModel: ObservableObject {
 
 struct VideoDigestView: View {
     @ObservedObject var model: VideoDigestModel
+    @State private var deleting: VideoDigestEntry?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -222,6 +256,10 @@ struct VideoDigestView: View {
                         Button(entry.html == nil ? "Open" : "Transcript") { NSWorkspace.shared.open(transcript) }
                             .help("The full transcript")
                     }
+                    if entry.canTalk {
+                        Button { model.talk(about: entry) } label: { Image(systemName: "waveform.and.mic") }
+                            .help("Talk about this video with a voice model that has its transcript and a web search")
+                    }
                     if entry.stage != .done, model.running == nil {
                         Button("Resume") { model.resume(entry) }
                     } else if entry.stage == .done, model.running == nil {
@@ -237,9 +275,34 @@ struct VideoDigestView: View {
                         NSWorkspace.shared.activateFileViewerSelecting([entry.folder])
                     } label: { Image(systemName: "folder") }
                     .help("Show in Finder")
+                    Button {
+                        deleting = entry
+                    } label: { Image(systemName: "trash") }
+                    .help("Delete this video (to the Trash)")
+                    // The video being made is not finished: it cannot be deleted meanwhile.
+                    .disabled(model.running != nil && entry.stage != .done)
+                }
+                .contextMenu {
+                    if entry.canTalk {
+                        Button("Talk about it…") { model.talk(about: entry) }
+                    }
+                    Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([entry.folder]) }
+                    Button("Delete…", role: .destructive) { deleting = entry }
+                        .disabled(model.running != nil && entry.stage != .done)
                 }
             }
             .listStyle(.inset)
+            .confirmationDialog(
+                "Delete “\(deleting?.title ?? "")”?",
+                isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+                titleVisibility: .visible,
+                presenting: deleting
+            ) { entry in
+                Button("Move to Trash", role: .destructive) { model.delete(entry) }
+                Button("Cancel", role: .cancel) {}
+            } message: { entry in
+                Text("Its folder goes to the Trash with everything in it (\(ByteCountFormatter.string(fromByteCount: entry.size, countStyle: .file)): audio, transcript, digest, full transcript, screenshots). untype studio no longer lists it.")
+            }
             Text("Requests sent from the iPhone (untype → Videos → On my Mac) are done here while untype runs.")
                 .font(.caption)
                 .foregroundStyle(.secondary)

@@ -156,6 +156,21 @@ final class VideoDigestPhone: ObservableObject {
         Task { await runHere(nil, resume: entry.folder, settings: settings) }
     }
 
+    /// Removes a video from the library (deleted from iCloud Drive).
+    func delete(_ entry: VideoDigestEntry) {
+        do {
+            try withLibrary { _ in try entry.delete() }
+        } catch {
+            problem = error.localizedDescription
+        }
+        refresh()
+    }
+
+    /// The folder's size, with access to the library.
+    func size(_ entry: VideoDigestEntry) -> Int64 {
+        withLibrary { _ in entry.size } ?? 0
+    }
+
     /// Makes the full transcript of a digested video, or the digest of a
     /// transcribed one, here (the transcript is already in the folder).
     func add(_ output: VideoDigestOutput, to entry: VideoDigestEntry, settings: AppSettings) {
@@ -220,6 +235,7 @@ struct VideosView: View {
     @EnvironmentObject private var model: VideoDigestPhone
     @State private var picking = false
     @State private var showing: VideoDigestEntry?
+    @State private var deleting: VideoDigestEntry?
 
     var body: some View {
         NavigationStack {
@@ -306,6 +322,9 @@ struct VideosView: View {
                             }
                         }
                         .swipeActions {
+                            if !(model.running != nil && entry.stage != .done) {
+                                Button("Delete", role: .destructive) { deleting = entry }
+                            }
                             if entry.stage != .done, model.running == nil {
                                 Button("Resume") { model.resume(entry, settings: settings) }.tint(.blue)
                             } else if entry.stage == .done, model.running == nil {
@@ -338,6 +357,17 @@ struct VideosView: View {
                 if case .success(let url) = result {
                     model.choose(url)
                 }
+            }
+            .confirmationDialog(
+                "Delete “\(deleting?.title ?? "")”?",
+                isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+                titleVisibility: .visible,
+                presenting: deleting
+            ) { entry in
+                Button("Delete", role: .destructive) { model.delete(entry) }
+                Button("Cancel", role: .cancel) {}
+            } message: { entry in
+                Text("Its folder is deleted from iCloud Drive on all your devices, with everything in it (\(ByteCountFormatter.string(fromByteCount: model.size(entry), countStyle: .file))). iCloud Drive keeps it in Recently Deleted for 30 days.")
             }
             .sheet(item: $showing) { entry in
                 DigestReader(entry: entry, library: model.library)

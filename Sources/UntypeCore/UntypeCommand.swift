@@ -55,6 +55,9 @@ public struct UntypeCommand {
         if argv.first == "video-digest" {
             return await videoDigest(Array(argv.dropFirst()))
         }
+        if argv.first == "video-talk" {
+            return await videoTalk(Array(argv.dropFirst()))
+        }
         #endif
         if argv.first == "ui" {
             do {
@@ -273,6 +276,110 @@ extension UntypeCommand {
             return fail(error)
         } catch {
             stderr.write("video-digest: \(error.localizedDescription)\n")
+            return ExitCode.unknown.rawValue
+        }
+    }
+
+    static let videoTalkUsage = """
+    usage: untype video-talk <video folder> [--provider gemini|openai] [--audio-file <file> --seconds <n>]
+
+    Talks about a video of the library with a speech-to-speech model that has its transcript and a web search.
+    Speak after "listening"; press Return to end. The conversation is saved in the video's folder.
+    Settings in ~/.tool-agents/untype/.env: UNTYPE_VIDEO_TALK_PROVIDER (or --provider), the provider's model
+    (UNTYPE_VIDEO_TALK_GEMINI_MODEL with GOOGLE_API_KEY, or UNTYPE_VIDEO_TALK_OPENAI_MODEL and
+    UNTYPE_VIDEO_TALK_OPENAI_TRANSCRIPTION_MODEL with OPENAI_API_KEY), TAVILY_API_KEY, UNTYPE_WEB_SEARCH_RESULTS,
+    UNTYPE_WEB_SEARCH_CONTENTS, UNTYPE_WEB_SEARCH_CONTENT_CHARACTERS.
+    --audio-file: a recorded question (PCM16 mono, 24 kHz) in place of the microphone, for --seconds seconds; nothing is played.
+
+    """
+
+    /// `untype video-talk …`: the spoken conversation from the command line.
+    func videoTalk(_ argv: [String]) async -> Int32 {
+        var folder: String?
+        var provider: LiveVoiceProvider?
+        var audioFile: String?
+        var seconds: Double?
+        var index = 0
+        func value() -> String? {
+            index += 1
+            return index < argv.count ? argv[index] : nil
+        }
+        while index < argv.count {
+            switch argv[index] {
+            case "--provider":
+                guard let given = value().flatMap(LiveVoiceProvider.init(rawValue:)) else {
+                    stderr.write(Self.videoTalkUsage)
+                    return ExitCode.configuration.rawValue
+                }
+                provider = given
+            case "--audio-file": audioFile = value()
+            case "--seconds": seconds = value().flatMap(Double.init)
+            default:
+                if folder == nil, !argv[index].hasPrefix("--") { folder = argv[index] } else {
+                    stderr.write(Self.videoTalkUsage)
+                    return ExitCode.configuration.rawValue
+                }
+            }
+            index += 1
+        }
+        guard let folder, (audioFile == nil) == (seconds == nil) else {
+            stderr.write(Self.videoTalkUsage)
+            return ExitCode.configuration.rawValue
+        }
+        do {
+            let settings = try VideoConversationSettings.load(try MeetingAssistantSettings.environment(), provider: provider)
+            let audio: LiveVoiceAudio
+            if let audioFile {
+                audio = LiveVoiceFileAudio(pcm: try Data(contentsOf: URL(fileURLWithPath: (audioFile as NSString).expandingTildeInPath)))
+            } else {
+                audio = LiveVoiceMacAudio()
+            }
+            let conversation = try await MainActor.run {
+                let conversation = try VideoConversation(folder: VideoDigestFolder(url: URL(fileURLWithPath: (folder as NSString).expandingTildeInPath)), settings: settings, audio: audio)
+                conversation.onEvent = { line in FileHandle.standardError.write(Data("… \(line)\n".utf8)) }
+                return conversation
+            }
+            await conversation.start()
+            if let seconds {
+                try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            } else {
+                if let audio = audio as? LiveVoiceMacAudio, !audio.removesEcho {
+                    stderr.write("The echo canceller could not be made: use headphones.\n")
+                }
+                stderr.write("Listening after the connection is made. Press Return to end.\n")
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    DispatchQueue.global().async {
+                        _ = readLine()
+                        continuation.resume()
+                    }
+                }
+            }
+            let (turns, state, notice, file) = await MainActor.run { () -> ([VideoConversationTurn], VideoConversation.State, String?, URL) in
+                let state = conversation.state
+                conversation.end()
+                return (conversation.turns, state, conversation.notice, conversation.file)
+            }
+            for turn in turns where !turn.text.isEmpty {
+                stdout.write("[\(turn.role.rawValue)] \(turn.text)\n")
+            }
+            if let audio = audio as? LiveVoiceFileAudio {
+                stderr.write("… \(String(format: "%.1f", audio.secondsPlayed)) s of speech received\n")
+            }
+            if let notice {
+                stderr.write("video-talk: \(notice)\n")
+            }
+            if case .ended(let reason?) = state {
+                stderr.write("video-talk: \(reason)\n")
+                return ExitCode.unknown.rawValue
+            }
+            if !turns.isEmpty {
+                stderr.write("… saved: \(file.path)\n")
+            }
+            return ExitCode.success.rawValue
+        } catch let error as UntypeError {
+            return fail(error)
+        } catch {
+            stderr.write("video-talk: \(error.localizedDescription)\n")
             return ExitCode.unknown.rawValue
         }
     }

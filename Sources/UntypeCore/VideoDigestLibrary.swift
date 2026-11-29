@@ -131,8 +131,43 @@ public struct VideoDigestEntry: Identifiable, Equatable {
     public let output: VideoDigestOutput
     public var id: String { folder.path }
 
+    /// The video has a transcript to talk about (FR-90).
+    public var canTalk: Bool {
+        guard let folder = try? VideoDigestFolder(url: folder) else { return false }
+        return FileManager.default.fileExists(atPath: folder.segments.path)
+    }
+
     /// The page to open first: the digest's, else the full transcript's.
     public var page: URL? { html ?? transcriptHTML }
+
+    /// What the folder takes on disk (audio, screenshots, documents), in bytes.
+    public var size: Int64 { Self.size(of: folder) }
+
+    public static func size(of folder: URL) -> Int64 {
+        let keys: [URLResourceKey] = [.totalFileAllocatedSizeKey, .fileSizeKey, .isRegularFileKey]
+        guard let files = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: keys) else { return 0 }
+        var total: Int64 = 0
+        for case let file as URL in files {
+            guard let values = try? file.resourceValues(forKeys: Set(keys)), values.isRegularFile == true else { continue }
+            total += Int64(values.totalFileAllocatedSize ?? values.fileSize ?? 0)
+        }
+        return total
+    }
+
+    /// Removes the video's folder from the library (FR-89): on the Mac it
+    /// goes to the Trash; on the iPhone it is deleted from iCloud Drive,
+    /// which keeps it in Recently Deleted for 30 days.
+    public func delete() throws {
+        do {
+            #if os(macOS)
+            try FileManager.default.trashItem(at: folder, resultingItemURL: nil)
+            #else
+            try FileManager.default.removeItem(at: folder)
+            #endif
+        } catch {
+            throw VideoDigestError.output("“\(title)” could not be deleted: \(error.localizedDescription)")
+        }
+    }
 
     public static func all(in library: URL) -> [VideoDigestEntry] {
         let folders = (try? FileManager.default.contentsOfDirectory(at: library, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])) ?? []
