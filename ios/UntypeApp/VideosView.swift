@@ -186,6 +186,18 @@ final class VideoDigestPhone: ObservableObject {
         withLibrary { _ in entry.size } ?? 0
     }
 
+    /// The page of a video that has only its transcript, made anew (FR-91).
+    func transcriptPage(_ entry: VideoDigestEntry) -> TranscriptPage? {
+        do {
+            return try withLibrary { _ in
+                TranscriptPage(file: try VideoTranscriptPage.write(for: entry.folder, linkDocuments: false), title: entry.title)
+            }
+        } catch {
+            problem = error.localizedDescription
+            return nil
+        }
+    }
+
     /// Makes the full transcript of a digested video, or the digest of a
     /// transcribed one, here (the transcript is already in the folder).
     func add(_ output: VideoDigestOutput, to entry: VideoDigestEntry, settings: AppSettings) {
@@ -286,6 +298,7 @@ struct VideosView: View {
     @State private var showing: VideoDigestEntry?
     @State private var deleting: VideoDigestEntry?
     @State private var talking: VideoDigestEntry?
+    @State private var transcriptPage: TranscriptPage?
     @State private var agent = false
     @State private var channels = false
 
@@ -366,7 +379,11 @@ struct VideosView: View {
                     }
                     ForEach(model.entries) { entry in
                         Button {
-                            if entry.page != nil { showing = entry }
+                            if entry.page != nil {
+                                showing = entry
+                            } else if entry.transcriptOnly {
+                                transcriptPage = model.transcriptPage(entry)
+                            }
                         } label: {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(entry.title).foregroundStyle(.primary).lineLimit(2)
@@ -382,7 +399,10 @@ struct VideosView: View {
                             if !(model.running != nil && entry.stage != .done) {
                                 Button("Delete", role: .destructive) { deleting = entry }
                             }
-                            if entry.stage != .done, model.running == nil {
+                            if entry.transcriptOnly, model.running == nil {
+                                Button("+ Transcript") { model.add(.transcript, to: entry, settings: settings) }.tint(.indigo)
+                                Button("+ Digest") { model.add(.digest, to: entry, settings: settings) }.tint(.blue)
+                            } else if entry.stage != .done, model.running == nil {
                                 Button("Resume") { model.resume(entry, settings: settings) }.tint(.blue)
                             } else if entry.stage == .done, model.running == nil {
                                 if entry.transcriptHTML == nil {
@@ -435,6 +455,17 @@ struct VideosView: View {
             .sheet(item: $showing) { entry in
                 DigestReader(entry: entry, library: model.library)
             }
+            .sheet(item: $transcriptPage) { page in
+                NavigationStack {
+                    WebPage(file: page.file, root: model.library)
+                        .ignoresSafeArea(edges: .bottom)
+                        .navigationTitle(page.title)
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) { Button("Done") { transcriptPage = nil } }
+                        }
+                }
+            }
             .sheet(item: $talking) { entry in
                 VideoTalkView(entry: entry, library: model.library)
             }
@@ -471,9 +502,17 @@ struct VideosView: View {
     private func entryStatus(_ entry: VideoDigestEntry) -> String {
         let date = entry.updated.formatted(date: .abbreviated, time: .shortened)
         if let error = entry.error { return "Stopped: \(error) · swipe to resume" }
+        if entry.transcriptOnly { return "Transcript, for talking about it · \(date)" }
         let made = [entry.html.map { _ in "Digest" }, entry.transcriptHTML.map { _ in "Full transcript" }].compactMap { $0 }.joined(separator: " + ")
         return entry.stage == .done ? (made.isEmpty ? date : "\(made) · \(date)") : "\(entry.stage.rawValue) · \(date)"
     }
+}
+
+/// A transcript page to show (a video that has only its transcript).
+struct TranscriptPage: Identifiable {
+    let file: URL
+    let title: String
+    var id: String { file.path }
 }
 
 enum VideoDigestModelLanguages {
@@ -573,6 +612,16 @@ struct ChannelsView: View {
                     }
                     .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.working)
                     if let found = model.found {
+                        if !found.channels.isEmpty {
+                            // Borderless, so a tap in the row hits one button, not both.
+                            HStack(spacing: 24) {
+                                Button("All") {
+                                    model.chosen = Set(found.channels.filter { model.standing($0.channel) != .following }.map(\.id))
+                                }
+                                Button("None") { model.chosen = [] }
+                            }
+                            .buttonStyle(.borderless)
+                        }
                         ForEach(found.channels) { item in
                             let standing = model.standing(item.channel)
                             Toggle(isOn: Binding(

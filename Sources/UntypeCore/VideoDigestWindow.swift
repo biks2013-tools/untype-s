@@ -174,6 +174,15 @@ public final class VideoDigestModel: ObservableObject {
         }
     }
 
+    /// Opens the page of a video that has only its transcript (made anew, with its conversations).
+    public func openTranscript(_ entry: VideoDigestEntry) {
+        do {
+            NSWorkspace.shared.open(try VideoTranscriptPage.write(for: entry.folder))
+        } catch {
+            problem = error.localizedDescription
+        }
+    }
+
     /// Makes the full transcript of a digested video, or the digest of a transcribed one.
     public func add(_ output: VideoDigestOutput, to entry: VideoDigestEntry) {
         guard var request = try? VideoDigestPipeline.job(VideoDigestFolder(url: entry.folder)).request else { return }
@@ -330,11 +339,20 @@ struct VideoDigestView: View {
                         Button(entry.html == nil ? "Open" : "Transcript") { NSWorkspace.shared.open(transcript) }
                             .help("The full transcript")
                     }
+                    if entry.transcriptOnly {
+                        Button("Open") { model.openTranscript(entry) }
+                            .help("The transcript as it was read, with the conversations about the video")
+                    }
                     if entry.canTalk {
                         Button { model.talk(about: entry) } label: { Image(systemName: "waveform.and.mic") }
                             .help("Talk about this video with a voice model that has its transcript and a web search")
                     }
-                    if entry.stage != .done, model.running == nil {
+                    if entry.transcriptOnly, model.running == nil {
+                        Button("+ Digest") { model.add(.digest, to: entry) }
+                            .help("Make the digest of this video")
+                        Button("+ Transcript") { model.add(.transcript, to: entry) }
+                            .help("Make the full transcript of this video")
+                    } else if entry.stage != .done, model.running == nil {
                         Button("Resume") { model.resume(entry) }
                     } else if entry.stage == .done, model.running == nil {
                         if entry.transcriptHTML == nil {
@@ -393,6 +411,9 @@ struct VideoDigestView: View {
         let date = entry.updated.formatted(date: .abbreviated, time: .shortened)
         if let error = entry.error {
             return "Stopped: \(error)"
+        }
+        if entry.transcriptOnly {
+            return "Transcript, for talking about it · \(date)"
         }
         return entry.stage == .done ? date : "\(entry.stage.rawValue) · \(date)"
     }

@@ -213,7 +213,9 @@ public struct VideoDigestPipeline: Sendable {
     /// `docx`: also a Word document of it.
     public func add(_ output: VideoDigestOutput, to folder: VideoDigestFolder, docx: Bool, progress: @escaping @Sendable (String) -> Void) async throws -> VideoDigestFolder {
         var job = try Self.job(folder)
-        guard job.stage == .done, job.video != nil else {
+        // Done, or only transcribed for talking about it (the agent's, FR-91).
+        let transcribedOnly = job.stage == .transcribed && job.error == nil
+        guard job.stage == .done || transcribedOnly, job.video != nil else {
             throw VideoDigestError.output("This video is not finished yet: resume it first.")
         }
         // Made elsewhere: its transcript may still be in iCloud only.
@@ -221,7 +223,8 @@ public struct VideoDigestPipeline: Sendable {
             try? FileManager.default.startDownloadingUbiquitousItem(at: folder.segments)
             throw VideoDigestError.output("The video's transcript is not on this device yet (iCloud is downloading it). Try again in a moment.")
         }
-        job.request.output = job.request.output.adding(output)
+        // A folder with only its transcript has made nothing of what its request named.
+        job.request.output = transcribedOnly ? output : job.request.output.adding(output)
         job.request.docx = job.request.docx || docx
         try save(job, folder)
         return try await continueJob(&job, folder: folder, tracks: [], only: output, progress: progress)

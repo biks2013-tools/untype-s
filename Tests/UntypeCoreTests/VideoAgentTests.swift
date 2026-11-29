@@ -214,6 +214,55 @@ private func tools(_ folder: URL, transcribed: @escaping @Sendable (String) -> V
     #expect(Set(agent.tools.map(\.name)).count == agent.tools.count)
 }
 
+@Test func aVideoTheAgentOpenedHasAPageWithItsTranscriptAndConversations() async throws {
+    let folder = try library()
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let agent = try tools(folder) { _ in }
+    try VideoChannels.update(folder) { $0.follow(alpha) }
+    _ = await agent.run(name: "new_videos", arguments: #"{"days":7}"#)
+    _ = await agent.run(name: "open_video", arguments: #"{"number":1}"#)
+
+    let entries = VideoDigestEntry.all(in: folder)
+    #expect(entries.count == 1)
+    let entry = try #require(entries.first)
+    // Only transcribed: nothing to open until now, no failure to resume.
+    #expect(entry.page == nil)
+    #expect(entry.transcriptOnly)
+
+    // A conversation about it, kept beside it.
+    let video = try VideoDigestFolder(url: entry.folder)
+    try FileManager.default.createDirectory(at: video.conversations, withIntermediateDirectories: true)
+    let record = VideoConversationRecord(provider: .openai, model: "a-model", started: Date(timeIntervalSince1970: 1_000), turns: [
+        VideoConversationTurn(id: 1, role: .user, text: "What is <new> here?", at: Date()),
+        VideoConversationTurn(id: 2, role: .tool, text: "{\"secret\":\"tool answer\"}", at: Date()),
+        VideoConversationTurn(id: 3, role: .model, text: "The newest words.", at: Date())
+    ])
+    try VideoDigestInbox.encoder.encode(record).write(to: video.conversations.appendingPathComponent("talk.json"))
+    try Data("<html></html>".utf8).write(to: video.conversations.appendingPathComponent("A summary.html"))
+
+    let file = try VideoTranscriptPage.write(for: entry.folder)
+    #expect(file.lastPathComponent.hasSuffix(".transcript.html"))
+    let page = try String(contentsOf: file, encoding: .utf8)
+    #expect(page.contains("The newest one"))
+    #expect(page.contains("the newest words"))
+    #expect(page.contains("watch?v=aaaaaaaaaa2&amp;t=65s"))
+    #expect(page.contains("What is &lt;new&gt; here?"))
+    #expect(!page.contains("tool answer"))
+    #expect(page.contains("href=\"\(video.conversations.lastPathComponent.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)!)/A%20summary.html\""))
+    // On the iPhone the documents are only named.
+    let named = try String(contentsOf: VideoTranscriptPage.write(for: entry.folder, linkDocuments: false), encoding: .utf8)
+    #expect(named.contains("<li>A summary.html</li>"))
+    // The new page is not taken for a digest or a full transcript.
+    #expect(VideoDigestEntry.all(in: folder).first?.transcriptOnly == true)
+}
+
+@Test func transcriptLinesAreJoinedIntoParagraphsOfAboutAMinute() {
+    let lines = [0, 20, 59, 61, 130].map { MeetingSegment(startMs: $0 * 1000, endMs: $0 * 1000 + 900, side: .call, speaker: nil, language: "en", text: "w\($0)") }
+    let paragraphs = VideoTranscriptPage.paragraphs(lines)
+    #expect(paragraphs.map(\.start) == [0, 61, 130])
+    #expect(paragraphs[0].text == "w0 w20 w59")
+}
+
 private final class Asked: @unchecked Sendable {
     private let lock = NSLock()
     private var values: [String] = []
