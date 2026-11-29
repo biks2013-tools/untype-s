@@ -559,6 +559,16 @@ final class UntypeUIModel: ObservableObject {
     /// Low Soniox balance warning (Settings → Speech → Soniox balance).
     @Published private(set) var balanceStatus = ""
     @Published private(set) var balanceChecking = false
+    /// Settings → Language Models → Check (plan-085): the last result of
+    /// each slot, with the settings it was for.
+    @Published private(set) var languageModelChecks: [LLMSlot: LanguageModelCheck] = [:]
+    /// Settings → Language Models: the deployment the primary model calls
+    /// when it is not the model typed there (AZURE_OPENAI_DEPLOYMENT).
+    @Published private(set) var primaryDeploymentNote: String?
+    /// The overlay notice of the turn being delivered (plan-085).
+    private var pendingTurnNotice: ProviderAccountAlert?
+    /// Language models the session runs without (plan-085).
+    private(set) var llmSetupProblems: [LLMSetupProblem] = []
     private var balanceWarningPolicy = BalanceWarningPolicy()
     private var lastBalanceCheck: Date?
     private var balanceTimer: Timer?
@@ -1192,6 +1202,79 @@ final class UntypeUIModel: ObservableObject {
         }
     }
 
+    // MARK: Language models (plan-085)
+
+    struct LanguageModelCheck: Equatable {
+        /// The provider and model the check was for.
+        let settingsKey: String
+        /// nil while the request is out.
+        var outcome: LLMConnectionCheck.Outcome?
+    }
+
+    private static func languageModelSettingsKey(_ settings: UntypeUISettings, slot: LLMSlot) -> String {
+        switch slot {
+        case .primary: return "\(settings.llmProvider)|\(settings.llmModel)"
+        case .alternative: return "\(settings.altLlmProvider)|\(settings.altLlmModel)"
+        case .alternative2: return "\(settings.alt2LlmProvider)|\(settings.alt2LlmModel)"
+        }
+    }
+
+    /// The slot's last Check, unless the provider or model changed since.
+    func languageModelCheck(_ slot: LLMSlot) -> LanguageModelCheck? {
+        guard let check = languageModelChecks[slot],
+              check.settingsKey == Self.languageModelSettingsKey(settings, slot: slot)
+        else {
+            return nil
+        }
+        return check
+    }
+
+    /// Sends one short request to the slot's model and keeps the result
+    /// for Settings. Only the outcome reaches the event log, never a key.
+    func checkLanguageModel(_ slot: LLMSlot) {
+        let key = Self.languageModelSettingsKey(settings, slot: slot)
+        if let running = languageModelChecks[slot], running.settingsKey == key, running.outcome == nil {
+            return
+        }
+        languageModelChecks[slot] = LanguageModelCheck(settingsKey: key, outcome: nil)
+        let currentSettings = settings
+        Task.detached { [weak self] in
+            let outcome = await LLMConnectionCheck.run(settings: currentSettings, slot: slot) { arguments in
+                try ConfigResolver(requireProtocolOutputForHybrid: false).resolve(argv: arguments)
+            }
+            dispatchToUI { [weak self] in
+                guard let self, self.languageModelChecks[slot]?.settingsKey == key else {
+                    return
+                }
+                self.languageModelChecks[slot] = LanguageModelCheck(settingsKey: key, outcome: outcome)
+                self.appendEvent("diagnostic.info: [untype] language model check (\(slot.rawValue)): \(LLMConnectionCheck.summary(outcome))")
+                if case let .failed(_, _, detail) = outcome {
+                    self.appendEvent("diagnostic.info: [untype] language model check (\(slot.rawValue)) answer: \(detail)")
+                }
+            }
+        }
+    }
+
+    /// Works out, without a request, whether the primary model calls a
+    /// deployment other than the model in Settings.
+    func refreshPrimaryDeploymentNote() {
+        let currentSettings = settings
+        Task.detached { [weak self] in
+            var note: String?
+            if currentSettings.llmProvider == LLMProvider.azureOpenAI.rawValue,
+               case .success(let identity?) = LLMConnectionCheck.identity(settings: currentSettings, slot: .primary, resolve: { arguments in
+                   try ConfigResolver(requireProtocolOutputForHybrid: false).resolve(argv: arguments)
+               }),
+               identity.model != currentSettings.llmModel {
+                note = "\(identity.model) (from AZURE_OPENAI_DEPLOYMENT)"
+            }
+            let resolved = note
+            dispatchToUI { [weak self] in
+                self?.primaryDeploymentNote = resolved
+            }
+        }
+    }
+
     private func balanceChecked(_ result: Result<SonioxBalance, Error>) {
         balanceChecking = false
         let time = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .short)
@@ -1599,6 +1682,14 @@ final class UntypeUIModel: ObservableObject {
         let allowed = values.filter { DotenvEditor.editableKeys.contains($0.key) }
         try DotenvEditor.upsert(allowed, into: DotenvEditor.userEnvURL())
         refreshCredentials()
+        // A Check result was for the old keys (plan-085).
+        languageModelChecks = [:]
+        // The warm session holds the keys it was made with: a new one, so
+        // the next turn uses the new keys. Not while a turn is recorded or
+        // delivered; a new session follows that turn anyway.
+        if sessionOwner == .hotkey, captureState == "warm", !hotkeyPressed, !runtimeStopInFlight {
+            reconcileHotkeyWarmSession(restartExistingHotkeySession: true)
+        }
         let set = allowed.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.keys.sorted()
         let cleared = allowed.filter { $0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.keys.sorted()
         var parts: [String] = []
@@ -1948,8 +2039,12 @@ final class UntypeUIModel: ObservableObject {
         let replacer = selectionReplacer
         Task.detached { [modelBox] in
             do {
-                let config = try ConfigResolver(requireProtocolOutputForHybrid: false)
-                    .resolve(argv: try currentSettings.sessionArguments())
+                let (config, llmProblems) = try LLMSetup.sessionConfig(settings: currentSettings) { arguments in
+                    try ConfigResolver(requireProtocolOutputForHybrid: false).resolve(argv: arguments)
+                }
+                dispatchToUI { [modelBox] in
+                    modelBox.model?.llmSetupChanged(llmProblems)
+                }
                 _ = try await UntypeRuntimeFactory.runSelectionHotkey(
                     config: config,
                     operators: operators,
@@ -1967,6 +2062,11 @@ final class UntypeUIModel: ObservableObject {
                         let text = line.trimmingCharacters(in: .whitespacesAndNewlines)
                         dispatchToUI { [modelBox] in
                             modelBox.model?.appendEvent("\(warning ? "diagnostic.warning" : "diagnostic.info"): \(text)")
+                        }
+                    },
+                    llmFailure: { failure in
+                        dispatchToUI { [modelBox] in
+                            modelBox.model?.handleLLMFailure(failure)
                         }
                     },
                     selectionReplacer: replacer,
@@ -2035,7 +2135,7 @@ final class UntypeUIModel: ObservableObject {
     private func finishSelectionHotkey() {
         selectionHotkeyInFlight = false
         if !hotkeyPressed, !runtimeStopInFlight {
-            overlay?.hideAfterDelay()
+            finishTurnOverlay()
         }
     }
 
@@ -2060,6 +2160,7 @@ final class UntypeUIModel: ObservableObject {
         }
         hotkeyPressed = true
         sendAfterDelivery = false
+        pendingTurnNotice = nil
         captureState = "recording"
         latestTranscript = ""
         timeline.clearPartial()
@@ -2301,12 +2402,18 @@ final class UntypeUIModel: ObservableObject {
                 dispatchToUI { [modelBox] in
                     modelBox.model?.appendEvent("diagnostic.info: [untype] preparing UI session arguments")
                 }
-                let args = try currentSettings.sessionArguments()
                 dispatchToUI { [modelBox] in
                     modelBox.model?.appendEvent("diagnostic.info: [untype] resolving UI session configuration")
                 }
-                let config = try ConfigResolver(requireProtocolOutputForHybrid: false).resolve(argv: args)
+                // A language model that is not set up correctly is left
+                // out, so dictation still starts (plan-085).
+                let (config, llmProblems) = try LLMSetup.sessionConfig(settings: currentSettings) { arguments in
+                    try ConfigResolver(requireProtocolOutputForHybrid: false).resolve(argv: arguments)
+                }
                 try Task.checkCancellation()
+                dispatchToUI { [modelBox] in
+                    modelBox.model?.llmSetupChanged(llmProblems)
+                }
                 for warning in config.warnings {
                     dispatchToUI { [modelBox] in
                         modelBox.model?.appendEvent("diagnostic.warning: \(warning)")
@@ -2484,7 +2591,7 @@ final class UntypeUIModel: ObservableObject {
                     self.startHotkeySession(source: "queued-press")
                     return
                 }
-                self.overlay?.hideAfterDelay()
+                self.finishTurnOverlay()
                 if self.restartWarmSessionAfterStop {
                     self.restartWarmSessionAfterStop = false
                     self.startHotkeyWarmSession()
@@ -2649,12 +2756,56 @@ final class UntypeUIModel: ObservableObject {
     /// once per `AlertThrottle.interval` for the same problem.
     private func alertUser(_ alert: ProviderAccountAlert) {
         timeline.commitError(alert.body)
-        overlay?.showNotice(alert.short, seconds: 6)
-        guard providerAlertThrottle.shouldShow(alert.key) else {
+        overlay?.showNotice(alert.short, detail: alert.detail, seconds: 6)
+        notifyUser(alert)
+    }
+
+    /// The macOS notification of an alert, at most once per
+    /// `AlertThrottle.interval` for the same problem.
+    private func notifyUser(_ alert: ProviderAccountAlert) {
+        guard alert.notifies, providerAlertThrottle.shouldShow(alert.key) else {
             return
         }
         UntypeUserNotifier.shared.post(title: alert.title, body: alert.body, identifier: alert.key)
         appendEvent("diagnostic.info: [untype] user alerted: \(alert.key)")
+    }
+
+    /// A language model step of the turn did not run (plan-085): a History
+    /// row now, a notification when the user has to fix something, and the
+    /// overlay notice when the turn ends (shown now, the end of the turn
+    /// would hide it at once).
+    fileprivate func handleLLMFailure(_ failure: LLMOperatorFailure) {
+        let setupProblem = failure.cause == .notConfigured
+            ? llmSetupProblems.first { $0.slot == (failure.llm?.slot ?? .primary) }
+            : nil
+        let alert = ProviderAccountAlert.make(for: failure, setupProblem: setupProblem)
+        appendEvent("diagnostic.info: [untype] language model step not run: \(failure.cause.tag) (\(failure.llm.map { "\($0.provider.rawValue)/\($0.model)" } ?? "no model"))")
+        timeline.commitError(alert.body)
+        pendingTurnNotice = alert
+        notifyUser(alert)
+    }
+
+    /// The end of a turn: the notice of a language model step that did not
+    /// run, or the usual fade.
+    private func finishTurnOverlay() {
+        guard let alert = pendingTurnNotice else {
+            overlay?.hideAfterDelay()
+            return
+        }
+        pendingTurnNotice = nil
+        overlay?.showNotice(alert.short, detail: alert.detail, seconds: 6)
+    }
+
+    /// The language models left out of the session because they are not
+    /// set up correctly. Told when that changes (a new problem), not at
+    /// every warm restart; each turn that needs one tells it again.
+    fileprivate func llmSetupChanged(_ problems: [LLMSetupProblem]) {
+        let known = llmSetupProblems
+        llmSetupProblems = problems
+        for problem in problems where !known.contains(problem) {
+            appendEvent("diagnostic.warning: [untype] \(problem.provider) is not set up correctly; the \(problem.slot.label) is left out of the session: \(problem.reason)")
+            alertUser(ProviderAccountAlert.make(forSetupProblem: problem))
+        }
     }
 
     private func scheduleWarmSessionRewarm() {
@@ -2775,6 +2926,8 @@ final class UntypeUIModel: ObservableObject {
             if warning, shouldSurfaceDiagnosticInTimeline(message) {
                 timeline.commitError(message)
             }
+        case .llmFailure(let failure):
+            handleLLMFailure(failure)
         case .audioActivity(let snapshot):
             let label = audioStatusLabel(snapshot)
             audioStatus = label
@@ -3466,15 +3619,14 @@ final class UntypeUIModel: ObservableObject {
         }
     }
 
+    /// Warnings that get a History row as they are. A language model step
+    /// that did not run (refine, translate, Ask) gets its row from
+    /// `handleLLMFailure`, in plain words, instead of the raw warning.
     private func shouldSurfaceDiagnosticInTimeline(_ message: String) -> Bool {
         let normalized = message.lowercased()
         return normalized.contains("push-to-talk release")
             || normalized.contains("failed to submit pending utterance")
-            || normalized.contains("operator failed")
-            || normalized.contains("refine operator is enabled")
-            || normalized.contains("translate operator is enabled")
-            || normalized.contains("ask operator is enabled")
-            || normalized.contains("ask operator failed")
+            || normalized.contains("clipboard operator failed")
             || normalized.contains("input operator failed")
     }
 

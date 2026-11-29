@@ -39,7 +39,8 @@ public enum UntypeRuntimeFactory {
             asker: try LLMRefinerFactory.makeAsker(
                 config: llm,
                 systemPrompt: config.prompts.askSystemPrompt
-            )
+            ),
+            identity: LLMIdentity(config: llm, slot: second ? .alternative2 : .alternative)
         )
     }
 
@@ -93,6 +94,7 @@ public enum UntypeRuntimeFactory {
             compositeRefineTranslator: compositeRefineTranslator,
             asker: asker,
             alternativeLLM: alternativeLLM,
+            primaryLLM: LLMIdentity(config: config.llm, slot: .primary),
             askUserPromptTemplate: config.prompts.askUserPromptTemplate,
             askTranslatedUserPromptTemplate: config.prompts.askTranslatedUserPromptTemplate,
             askConversation: AskConversation(),
@@ -142,6 +144,9 @@ public enum UntypeRuntimeFactory {
                         return
                     case .audioActivity:
                         return
+                    case .llmFailure:
+                        // The warning line was written to stderr already.
+                        return
                     }
                 },
                 saveProtocolSettings: { snapshot in
@@ -171,10 +176,15 @@ public enum UntypeRuntimeFactory {
         dictionary: UserDictionary = .empty
     ) throws -> UntypeRuntimeSession {
         let protocolConfig = try resolvedProtocolConfig(config.protocolConfig)
-        let controllerDiagnostics = ProtocolControllerDiagnostics { line, warning in
-            diagnosticsOutput.write(line.hasSuffix("\n") ? line : "\(line)\n")
-            eventSink(.diagnostic(message: line, warning: warning))
-        }
+        let controllerDiagnostics = ProtocolControllerDiagnostics(
+            write: { line, warning in
+                diagnosticsOutput.write(line.hasSuffix("\n") ? line : "\(line)\n")
+                eventSink(.diagnostic(message: line, warning: warning))
+            },
+            llmFailure: { failure in
+                eventSink(.llmFailure(failure))
+            }
+        )
         let runtimeDiagnostics = ProtocolControllerDiagnostics { line, _ in
             diagnosticsOutput.write(line.hasSuffix("\n") ? line : "\(line)\n")
         }
@@ -215,6 +225,7 @@ public enum UntypeRuntimeFactory {
             compositeRefineTranslator: compositeRefineTranslator,
             asker: asker,
             alternativeLLM: alternativeLLM,
+            primaryLLM: LLMIdentity(config: config.llm, slot: .primary),
             askUserPromptTemplate: config.prompts.askUserPromptTemplate,
             askTranslatedUserPromptTemplate: config.prompts.askTranslatedUserPromptTemplate,
             turnContext: turnContext,
@@ -330,6 +341,7 @@ public enum UntypeRuntimeFactory {
         askConversation: AskConversation,
         protocolOutput: TextOutput,
         diagnostics: @escaping @Sendable (_ line: String, _ warning: Bool) -> Void,
+        llmFailure: @escaping @Sendable (LLMOperatorFailure) -> Void = { _ in },
         selectionReplacer: (@Sendable (String) async -> FocusedInputDeliveryResult?)? = nil,
         focusedInputPreparation: @escaping @Sendable () async -> Void = {},
         streamingProgress: (@Sendable (String) -> Void)? = nil
@@ -364,6 +376,7 @@ public enum UntypeRuntimeFactory {
                 systemPrompt: config.prompts.askSystemPrompt
             ),
             alternativeLLM: alternativeLLM,
+            primaryLLM: LLMIdentity(config: config.llm, slot: .primary),
             askUserPromptTemplate: config.prompts.askUserPromptTemplate,
             askTranslatedUserPromptTemplate: config.prompts.askTranslatedUserPromptTemplate,
             turnContext: SelectionHotkeyPlan.turnContext(selectedText: selectedText, screenshot: screenshot),
@@ -385,7 +398,7 @@ public enum UntypeRuntimeFactory {
                 await focusedInputPreparation()
                 return try await focusedInputDelivery.deliver(text)
             },
-            diagnostics: ProtocolControllerDiagnostics(write: diagnostics),
+            diagnostics: ProtocolControllerDiagnostics(write: diagnostics, llmFailure: llmFailure),
             visibleOperatorDiagnostics: true,
             streamingProgress: streamingProgress
         )

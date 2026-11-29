@@ -145,6 +145,8 @@ public enum TranscriptionSessionEvent: Sendable, Equatable {
     case ready(message: String)
     case diagnostic(message: String, warning: Bool)
     case audioActivity(AudioActivitySnapshot)
+    /// A language model step of a turn did not run (plan-085).
+    case llmFailure(LLMOperatorFailure)
 }
 
 public struct AudioActivitySnapshot: Sendable, Equatable {

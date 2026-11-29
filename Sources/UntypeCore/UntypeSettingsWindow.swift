@@ -1071,49 +1071,110 @@ struct UntypeSettingsView: View {
     @ViewBuilder
     private var modelsPane: some View {
         Section {
-            Toggle("Use a language model", isOn: binding(\.llmEnabled))
-            Picker("Provider", selection: binding(\.llmProvider)) {
-                ForEach(LLMProvider.allCases, id: \.rawValue) { provider in
-                    Text(provider.rawValue).tag(provider.rawValue)
+            Group {
+                Toggle("Use a language model", isOn: binding(\.llmEnabled))
+                Picker("Provider", selection: binding(\.llmProvider)) {
+                    providerOptions(current: model.settings.llmProvider)
+                }
+                TextField("Model", text: binding(\.llmModel))
+            }
+            .disabled(sessionShapingDisabled)
+            if let note = model.primaryDeploymentNote {
+                LabeledContent("Deployment in use") {
+                    mono(note)
                 }
             }
-            TextField("Model", text: binding(\.llmModel))
+            languageModelCheckRow(.primary)
         } header: {
             Text("Primary")
         } footer: {
             caption("Used by refine, translate and Ask. API keys are set in Permissions & Keys.")
         }
-        .disabled(sessionShapingDisabled)
+        .task(id: "\(model.settings.llmProvider)|\(model.settings.llmModel)") {
+            model.refreshPrimaryDeploymentNote()
+        }
 
         Section {
-            Picker("Provider", selection: binding(\.altLlmProvider)) {
-                Text("None").tag("")
-                ForEach(LLMProvider.allCases, id: \.rawValue) { provider in
-                    Text(provider.rawValue).tag(provider.rawValue)
+            Group {
+                Picker("Provider", selection: binding(\.altLlmProvider)) {
+                    Text("None").tag("")
+                    providerOptions(current: model.settings.altLlmProvider)
                 }
+                TextField("Model", text: binding(\.altLlmModel))
             }
-            TextField("Model", text: binding(\.altLlmModel))
+            .disabled(sessionShapingDisabled)
+            if !model.settings.altLlmProvider.isEmpty {
+                languageModelCheckRow(.alternative)
+            }
         } header: {
             Text("Alternative")
         } footer: {
             caption(alternativeLLMCaption)
         }
-        .disabled(sessionShapingDisabled)
 
         Section {
-            Picker("Provider", selection: binding(\.alt2LlmProvider)) {
-                Text("None").tag("")
-                ForEach(LLMProvider.allCases, id: \.rawValue) { provider in
-                    Text(provider.rawValue).tag(provider.rawValue)
+            Group {
+                Picker("Provider", selection: binding(\.alt2LlmProvider)) {
+                    Text("None").tag("")
+                    providerOptions(current: model.settings.alt2LlmProvider)
                 }
+                TextField("Model", text: binding(\.alt2LlmModel))
             }
-            TextField("Model", text: binding(\.alt2LlmModel))
+            .disabled(sessionShapingDisabled)
+            if !model.settings.alt2LlmProvider.isEmpty {
+                languageModelCheckRow(.alternative2)
+            }
         } header: {
             Text("Alternative 2 (Push-to-Act)")
         } footer: {
             caption(alternative2LLMCaption)
         }
-        .disabled(sessionShapingDisabled)
+    }
+
+    /// The providers untype can run (plan-085); a provider set elsewhere
+    /// that it cannot run stays visible, marked, so the setting is not hidden.
+    @ViewBuilder
+    private func providerOptions(current: String) -> some View {
+        ForEach(LLMProvider.selectable(current: current), id: \.self) { provider in
+            let runs = LLMProvider(rawValue: provider)?.isImplemented ?? false
+            Text(runs ? provider : "\(provider) (not available)").tag(provider)
+        }
+    }
+
+    /// Check: one short request to the slot's model (plan-085).
+    @ViewBuilder
+    private func languageModelCheckRow(_ slot: LLMSlot) -> some View {
+        let check = model.languageModelCheck(slot)
+        LabeledContent("Connection") {
+            HStack(spacing: 8) {
+                if let check {
+                    if let outcome = check.outcome {
+                        status(LLMConnectionCheck.summary(outcome), tone: languageModelCheckTone(outcome))
+                            .help(LLMConnectionCheck.summary(outcome))
+                    } else {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Checking…")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Button("Check") {
+                    model.checkLanguageModel(slot)
+                }
+                .disabled(check != nil && check?.outcome == nil)
+            }
+        }
+        if let outcome = check?.outcome, let advice = LLMConnectionCheck.advice(outcome) {
+            caption(advice)
+        }
+    }
+
+    private func languageModelCheckTone(_ outcome: LLMConnectionCheck.Outcome) -> UntypeStatusTone {
+        switch outcome {
+        case .works: return .ok
+        case .notConfigured: return .off
+        case .failed, .notSetUp: return .warn
+        }
     }
 
     // MARK: Permissions & keys

@@ -11,10 +11,23 @@ public enum LLMRefinementFailureKind: String, Sendable, Equatable {
 public struct LLMRefinementError: Error, Sendable, Equatable, LocalizedError {
     public let kind: LLMRefinementFailureKind
     public let message: String
+    /// The provider's HTTP status when it answered with an error (401 and
+    /// 404 need different advice); nil for transport and shape failures.
+    public let statusCode: Int?
 
-    public init(_ message: String, kind: LLMRefinementFailureKind) {
+    public init(_ message: String, kind: LLMRefinementFailureKind, statusCode: Int? = nil) {
         self.kind = kind
         self.message = message
+        self.statusCode = statusCode
+    }
+
+    /// The error an HTTP error answer of an LLM provider becomes.
+    static func http(status: Int, body: String) -> LLMRefinementError {
+        LLMRefinementError(
+            "LLM HTTP \(status): \(truncate(body, max: 200))",
+            kind: [401, 403].contains(status) ? .auth : .server,
+            statusCode: status
+        )
     }
 
     public var errorDescription: String? {
@@ -237,11 +250,7 @@ public final class URLSessionLLMHTTPClient: NSObject, LLMHTTPClient, @unchecked 
                         for try await byte in bytes {
                             errorBody.append(byte)
                         }
-                        let kind: LLMRefinementFailureKind = [401, 403].contains(http.statusCode) ? .auth : .server
-                        throw LLMRefinementError(
-                            "LLM HTTP \(http.statusCode): \(truncate(errorBody.utf8Text, max: 200))",
-                            kind: kind
-                        )
+                        throw LLMRefinementError.http(status: http.statusCode, body: errorBody.utf8Text)
                     }
 
                     for try await line in bytes.lines {
@@ -523,11 +532,7 @@ public final class AzureOpenAIRefiner: TextRefining, StreamingTextRefining, Imag
 
     private func validateHTTP(_ response: LLMHTTPResponse) throws {
         guard (200..<300).contains(response.statusCode) else {
-            let kind: LLMRefinementFailureKind = [401, 403].contains(response.statusCode) ? .auth : .server
-            throw LLMRefinementError(
-                "LLM HTTP \(response.statusCode): \(truncate(response.body.utf8Text, max: 200))",
-                kind: kind
-            )
+            throw LLMRefinementError.http(status: response.statusCode, body: response.body.utf8Text)
         }
     }
 
@@ -790,11 +795,7 @@ public final class GoogleRefiner: TextRefining, StreamingTextRefining, ImageInpu
 
     private func validateHTTP(_ response: LLMHTTPResponse) throws {
         guard (200..<300).contains(response.statusCode) else {
-            let kind: LLMRefinementFailureKind = [401, 403].contains(response.statusCode) ? .auth : .server
-            throw LLMRefinementError(
-                "LLM HTTP \(response.statusCode): \(truncate(response.body.utf8Text, max: 200))",
-                kind: kind
-            )
+            throw LLMRefinementError.http(status: response.statusCode, body: response.body.utf8Text)
         }
     }
 
@@ -927,11 +928,7 @@ public final class AnthropicMessagesRefiner: TextRefining, StreamingTextRefining
             throw mapTransportError(error)
         }
         guard (200..<300).contains(response.statusCode) else {
-            let kind: LLMRefinementFailureKind = [401, 403].contains(response.statusCode) ? .auth : .server
-            throw LLMRefinementError(
-                "LLM HTTP \(response.statusCode): \(truncate(response.body.utf8Text, max: 200))",
-                kind: kind
-            )
+            throw LLMRefinementError.http(status: response.statusCode, body: response.body.utf8Text)
         }
         return try parseContent(response.body)
     }

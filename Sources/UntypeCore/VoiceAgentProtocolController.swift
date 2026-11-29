@@ -3,9 +3,17 @@ import Foundation
 
 public struct ProtocolControllerDiagnostics {
     public let write: (_ line: String, _ warning: Bool) -> Void
+    /// A language model step of a section that did not run, for the user
+    /// (plan-085): once per section, after its steps, before delivery. The
+    /// warning line is written as well.
+    public let llmFailure: ((LLMOperatorFailure) -> Void)?
 
-    public init(write: @escaping (_ line: String, _ warning: Bool) -> Void) {
+    public init(
+        write: @escaping (_ line: String, _ warning: Bool) -> Void,
+        llmFailure: ((LLMOperatorFailure) -> Void)? = nil
+    ) {
         self.write = write
+        self.llmFailure = llmFailure
     }
 }
 
@@ -24,17 +32,21 @@ public struct ProtocolLLMClients {
     public let translator: TextRefining?
     public let compositeRefineTranslator: CompositeRefineTranslating?
     public let asker: TextRefining?
+    /// Which model these clients call, for failure messages.
+    public let identity: LLMIdentity?
 
     public init(
         refiner: TextRefining?,
         translator: TextRefining?,
         compositeRefineTranslator: CompositeRefineTranslating?,
-        asker: TextRefining?
+        asker: TextRefining?,
+        identity: LLMIdentity? = nil
     ) {
         self.refiner = refiner
         self.translator = translator
         self.compositeRefineTranslator = compositeRefineTranslator
         self.asker = asker
+        self.identity = identity
     }
 }
 
@@ -54,6 +66,8 @@ public final class VoiceAgentProtocolController {
     private let compositeRefineTranslator: CompositeRefineTranslating?
     private let asker: TextRefining?
     private let alternativeLLM: ProtocolLLMClients?
+    /// The primary model, for failure messages.
+    private let primaryLLM: LLMIdentity?
     private let askUserPromptTemplate: String
     private let askTranslatedUserPromptTemplate: String
     private let turnContext: UntypeTurnContext?
@@ -89,6 +103,7 @@ public final class VoiceAgentProtocolController {
         compositeRefineTranslator: CompositeRefineTranslating? = nil,
         asker: TextRefining? = nil,
         alternativeLLM: ProtocolLLMClients? = nil,
+        primaryLLM: LLMIdentity? = nil,
         askUserPromptTemplate: String = UntypePromptDefaults.askUserPromptTemplate,
         askTranslatedUserPromptTemplate: String = UntypePromptDefaults.askTranslatedUserPromptTemplate,
         turnContext: UntypeTurnContext? = nil,
@@ -118,6 +133,7 @@ public final class VoiceAgentProtocolController {
         self.compositeRefineTranslator = compositeRefineTranslator
         self.asker = asker
         self.alternativeLLM = alternativeLLM
+        self.primaryLLM = primaryLLM
         self.askUserPromptTemplate = askUserPromptTemplate
         self.askTranslatedUserPromptTemplate = askTranslatedUserPromptTemplate
         self.turnContext = turnContext
@@ -418,7 +434,21 @@ public final class VoiceAgentProtocolController {
             warn("Window text operator is enabled, but the text of the app's window was not captured. The text was not processed by an LLM.")
         }
         let skipLLM = alternativeMissing || screenshotMissing || windowTextMissing
-        let warnMissingLLM: (String) -> Void = skipLLM ? { _ in } : { [weak self] message in self?.warn(message) }
+        // The model these steps call, and the steps that did not run, told
+        // to the user once after the steps (plan-085).
+        let llmInUse = useAlternative ? alternativeLLM?.identity : primaryLLM
+        var llmFailures: [LLMOperatorFailure] = []
+        // Called only within this method, so `self` is held strongly.
+        let warnMissingLLM: (LLMOperatorSteps, String) -> Void = { steps, message in
+            guard !skipLLM else {
+                return
+            }
+            self.warn(message)
+            llmFailures.append(LLMOperatorFailure(steps: steps, llm: llmInUse, cause: .notConfigured, detail: message))
+        }
+        let recordLLMFailure: (LLMOperatorSteps, Error) -> Void = { steps, error in
+            llmFailures.append(LLMOperatorFailure(steps: steps, llm: llmInUse, error: error))
+        }
         let refiner = screenshotMissing || windowTextMissing ? nil : useAlternative ? alternativeLLM?.refiner : self.refiner
         let translator = screenshotMissing || windowTextMissing ? nil : useAlternative ? alternativeLLM?.translator : self.translator
         let compositeRefineTranslator = screenshotMissing || windowTextMissing ? nil : useAlternative ? alternativeLLM?.compositeRefineTranslator : self.compositeRefineTranslator
@@ -435,7 +465,7 @@ public final class VoiceAgentProtocolController {
 
         if shouldAsk {
             if asker == nil {
-                warnMissingLLM("Ask operator is enabled, but no LLM is configured.")
+                warnMissingLLM(.ask, "Ask operator is enabled, but no LLM is configured.")
             } else {
                 operatorDiagnostic(.ask, stage: "started")
                 let request = spokenText.isEmpty
@@ -486,6 +516,7 @@ public final class VoiceAgentProtocolController {
                 } catch {
                     summary.askMs = summary.askMs ?? 0
                     logOperatorFailure(.ask, error: error)
+                    recordLLMFailure(.ask, error)
                 }
             }
         } else if shouldCompositeProcess {
@@ -515,10 +546,11 @@ public final class VoiceAgentProtocolController {
                 summary.translateMs = summary.translateMs ?? 0
                 logOperatorFailure(.refine, error: error)
                 logOperatorFailure(.translate, error: error)
+                recordLLMFailure([.refine, .translate], error)
             }
         } else if operators.contains(.refine) {
             if refiner == nil {
-                warnMissingLLM("Refine operator is enabled, but no LLM refiner is configured.")
+                warnMissingLLM(.refine, "Refine operator is enabled, but no LLM refiner is configured.")
             } else {
                 operatorDiagnostic(.refine, stage: "started")
                 do {
@@ -533,13 +565,14 @@ public final class VoiceAgentProtocolController {
                 } catch {
                     summary.refineMs = summary.refineMs ?? 0
                     logOperatorFailure(.refine, error: error)
+                    recordLLMFailure(.refine, error)
                 }
             }
         }
 
         if !shouldAsk && !shouldCompositeProcess && operators.contains(.translate) {
             if translator == nil {
-                warnMissingLLM("Translate operator is enabled, but no LLM translator is configured.")
+                warnMissingLLM(.translate, "Translate operator is enabled, but no LLM translator is configured.")
             } else {
                 operatorDiagnostic(.translate, stage: "started")
                 sourceLanguage = detectProtocolLanguage(current)
@@ -559,7 +592,14 @@ public final class VoiceAgentProtocolController {
                 } catch {
                     summary.translateMs = summary.translateMs ?? 0
                     logOperatorFailure(.translate, error: error)
+                    recordLLMFailure(.translate, error)
                 }
+            }
+        }
+
+        if let llmFailure = diagnostics.llmFailure {
+            for failure in LLMOperatorFailure.merged(llmFailures) {
+                llmFailure(failure)
             }
         }
 
