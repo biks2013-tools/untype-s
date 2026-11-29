@@ -80,6 +80,21 @@ final class AppSettings: ObservableObject {
     /// remembers the last choice.
     @AppStorage("meeting.transcript") var meetingTranscript = true
 
+    // Talking about a video (FR-90): the voice model and its web search.
+    static let openAIKeyName = VideoConversationSettings.openAIKeyKey
+    static let geminiKeyName = VideoConversationSettings.geminiKeyKey
+    static let searchKeyName = WebSearchSettings.keyKey
+    @AppStorage("talk.provider") var talkProviderRaw = ""
+    @AppStorage("talk.geminiModel") var talkGeminiModel = ""
+    @AppStorage("talk.openAIModel") var talkOpenAIModel = ""
+    @AppStorage("talk.openAITranscriptionModel") var talkOpenAITranscriptionModel = ""
+    /// The microphone opens only on "Speak" (for places where others talk).
+    @AppStorage("talk.onDemand") var talkOnDemand = false
+    /// Numbers as typed; empty until the user gives one.
+    @AppStorage("talk.search.results") var searchResults = ""
+    @AppStorage("talk.search.contents") var searchContents = ""
+    @AppStorage("talk.search.characters") var searchCharacters = ""
+
     @Published private(set) var dictionary = UserDictionary.empty
     @Published var dictionaryProblem: String?
 
@@ -174,6 +189,60 @@ final class AppSettings: ObservableObject {
             providerConfig: providerConfig,
             verbose: false
         )
+    }
+
+    // MARK: - Talking about a video
+
+    var talkProvider: LiveVoiceProvider? {
+        LiveVoiceProvider(rawValue: talkProviderRaw)
+    }
+
+    /// What a web search gives the voice model, as set in Settings.
+    func searchSettings() throws -> WebSearchSettings {
+        func number(_ text: String, _ name: String) throws -> Int {
+            guard let value = Int(text.trimmingCharacters(in: .whitespaces)) else {
+                throw AppError("Enter \(name) in Settings → Talking about a video.")
+            }
+            return value
+        }
+        do {
+            return try WebSearchSettings(
+                results: try number(searchResults, "how many results a web search lists"),
+                contents: try number(searchContents, "how many results come with their content"),
+                characters: try number(searchCharacters, "the most characters of a page")
+            )
+        } catch let error as AppError {
+            throw error
+        } catch {
+            throw AppError("Settings → Talking about a video: the results must be 1 to 20, the results with content no more than the results, and the characters a page at least 500.")
+        }
+    }
+
+    /// Everything a spoken conversation about a video needs; what is
+    /// missing is named.
+    func talkSettings() throws -> VideoConversationSettings {
+        guard let provider = talkProvider else {
+            throw AppError("Choose the voice model in Settings → Talking about a video.")
+        }
+        let model = (provider == .gemini ? talkGeminiModel : talkOpenAIModel).trimmingCharacters(in: .whitespaces)
+        guard !model.isEmpty else {
+            throw AppError("Enter the \(provider.title) model's name in Settings → Talking about a video.")
+        }
+        guard let key = KeychainStore.read(provider == .gemini ? Self.geminiKeyName : Self.openAIKeyName) else {
+            throw AppError("Enter the \(provider == .gemini ? "Google" : "OpenAI") key in Settings → Talking about a video.")
+        }
+        var transcription: String?
+        if provider == .openai {
+            let name = talkOpenAITranscriptionModel.trimmingCharacters(in: .whitespaces)
+            guard !name.isEmpty else {
+                throw AppError("Enter the model that writes down what you say in Settings → Talking about a video.")
+            }
+            transcription = name
+        }
+        guard let searchKey = KeychainStore.read(Self.searchKeyName) else {
+            throw AppError("Enter the Tavily key (web search) in Settings → Talking about a video.")
+        }
+        return VideoConversationSettings(provider: provider, model: model, apiKey: key, transcriptionModel: transcription, searchKey: searchKey, search: try searchSettings())
     }
 
     // MARK: - Dictionary

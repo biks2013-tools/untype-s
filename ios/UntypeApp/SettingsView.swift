@@ -53,6 +53,35 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    Picker("Voice model", selection: $settings.talkProviderRaw) {
+                        Text("None").tag("")
+                        ForEach(LiveVoiceProvider.allCases, id: \.rawValue) { provider in
+                            Text(provider.title).tag(provider.rawValue)
+                        }
+                    }
+                    if settings.talkProvider == .gemini {
+                        KeyField(title: "Google key", name: AppSettings.geminiKeyName)
+                            .id("talk." + AppSettings.geminiKeyName)
+                        plainField("Model (for example: gemini-3.8-live)", $settings.talkGeminiModel)
+                    }
+                    if settings.talkProvider == .openai {
+                        KeyField(title: "OpenAI key", name: AppSettings.openAIKeyName)
+                        plainField("Model (for example: gpt-realtime-2.1)", $settings.talkOpenAIModel)
+                        plainField("Writes down what you say (for example: gpt-4o-transcribe)", $settings.talkOpenAITranscriptionModel)
+                    }
+                    if settings.talkProvider != nil {
+                        KeyField(title: "Tavily key (web search)", name: AppSettings.searchKeyName)
+                        LabeledContent("Results of a search") { numberField("1–20", $settings.searchResults) }
+                        LabeledContent("Results with their content") { numberField("0 or more", $settings.searchContents) }
+                        LabeledContent("Characters of a page, at most") { numberField("500 or more", $settings.searchCharacters) }
+                    }
+                } header: {
+                    Text("Talking about a video")
+                } footer: {
+                    Text("In Videos, swipe a video and tap Talk: a voice model that has the video's transcript and a web search answers aloud. The provider charges each minute. The Google key is the same one as for Google Gemini above.")
+                }
+
+                Section {
                     HStack {
                         TextField("New word", text: $newWord)
                             .textInputAutocapitalization(.never)
@@ -94,6 +123,19 @@ struct SettingsView: View {
                 }
             }
         }
+    }
+
+    private func plainField(_ title: String, _ text: Binding<String>) -> some View {
+        TextField(title, text: text)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+    }
+
+    private func numberField(_ hint: String, _ text: Binding<String>) -> some View {
+        TextField(hint, text: text)
+            .keyboardType(.numberPad)
+            .multilineTextAlignment(.trailing)
+            .frame(maxWidth: 110)
     }
 
     private func addWord() {

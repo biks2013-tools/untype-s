@@ -1,6 +1,6 @@
 # plan-082 — Talking about a video (FR-90)
 
-Status: **step 1 built, not released** (2026-11-29): core, `untype video-talk`, Mac window. Not yet heard on a Mac's loudspeaker and microphone by a person. Steps 2 and 3 open.
+Status: **step 1 released** in Mac build 100 (2026-11-29; the user talked to it and found it working). **Step 2 built** (2026-11-29, iPhone build 9): compiled and installed, not yet talked to on the iPhone. Step 3 open.
 
 ## Request (user, 2026-11-29)
 
@@ -43,7 +43,7 @@ VideoConversation (@MainActor, UntypeCore, both platforms)
 ## Steps
 
 1. **Done.** Core, tests (8), `untype video-talk <folder> [--provider] [--audio-file --seconds]`, Mac window (button on each video with a transcript; model picker, Mute, the search's three numbers, the turns). Checked with a recorded Greek question through the Swift code, both models: heard, searched, answered, saved. The Mac's audio starts without error; **echo removal and interruption with a real voice are not checked** (the user's test, from the terminal first).
-2. iPhone: `LiveVoiceAudio` with `AVAudioSession` voice chat (the system's echo cancellation; no dictation capture to protect there), keys in the Keychain (Gemini or OpenAI, Tavily), Videos tab.
+2. **Built.** iPhone: `LiveVoicePhoneAudio` (`AVAudioSession` play-and-record in voice-chat mode, loudspeaker by default, the engine's voice processing on: iOS removes the model's voice from the microphone; there is no second capture to protect as on the Mac). Settings → "Talking about a video": the voice model, its key (Google or OpenAI) and model names, the Tavily key, the search's three numbers; keys in the Keychain, nothing assumed. Videos tab: swipe a video with a transcript to the right → **Talk** opens the conversation sheet (model picker, Talk / End, Mute, the search's numbers, the turns). The conversation ends when the sheet is closed, when untype goes to the background, or when a call takes the microphone; it is refused during a call, a dictation or a meeting recording. Not checked: everything that needs a voice (echo, interruption, the loudspeaker's level).
 3. A tool that writes a document from the conversation (the text model of the digest over the saved turns and the transcript; HTML and Word in the video's folder).
 
 ## Limits

@@ -47,6 +47,8 @@ final class VideoDigestPhone: ObservableObject {
     @Published private(set) var progress = ""
     @Published var problem: String?
     @Published private(set) var entries: [VideoDigestEntry] = []
+    /// The videos whose transcript is here to talk about (FR-90).
+    @Published private(set) var talkable: Set<String> = []
     @Published private(set) var requests: [VideoDigestInboxRequest] = []
 
     var place: Place { Place(rawValue: placeRaw) ?? .phone }
@@ -86,6 +88,9 @@ final class VideoDigestPhone: ObservableObject {
     func refresh() {
         withLibrary { library in
             entries = VideoDigestEntry.all(in: library)
+            // A finished video has a transcript; one made on the Mac may not be
+            // downloaded here yet (asking to talk about it starts the download).
+            talkable = Set(entries.filter { $0.stage == .done || $0.canTalk }.map(\.id))
             let inbox = VideoDigestInbox.folder(library)
             var found: [VideoDigestInboxRequest] = []
             for sub in ["", "claimed", "done", "failed"] {
@@ -236,6 +241,7 @@ struct VideosView: View {
     @State private var picking = false
     @State private var showing: VideoDigestEntry?
     @State private var deleting: VideoDigestEntry?
+    @State private var talking: VideoDigestEntry?
 
     var body: some View {
         NavigationStack {
@@ -321,6 +327,11 @@ struct VideosView: View {
                                 Text(entryStatus(entry)).font(.caption).foregroundStyle(entry.error == nil ? Color.secondary : Color.orange).lineLimit(2)
                             }
                         }
+                        .swipeActions(edge: .leading) {
+                            if model.talkable.contains(entry.id) {
+                                Button { talking = entry } label: { Label("Talk", systemImage: "waveform.and.mic") }.tint(.green)
+                            }
+                        }
                         .swipeActions {
                             if !(model.running != nil && entry.stage != .done) {
                                 Button("Delete", role: .destructive) { deleting = entry }
@@ -371,6 +382,9 @@ struct VideosView: View {
             }
             .sheet(item: $showing) { entry in
                 DigestReader(entry: entry, library: model.library)
+            }
+            .sheet(item: $talking) { entry in
+                VideoTalkView(entry: entry, library: model.library)
             }
         }
     }

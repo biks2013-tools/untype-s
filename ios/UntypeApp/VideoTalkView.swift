@@ -1,0 +1,299 @@
+import AVFoundation
+import Combine
+import SwiftUI
+import UIKit
+import UntypeCore
+
+/// One spoken conversation about a video on the iPhone (FR-90).
+@MainActor
+final class VideoTalkPhone: ObservableObject {
+    @Published private(set) var conversation: VideoConversation?
+    @Published var problem: String?
+    @Published private(set) var level: Float = 0
+
+    /// A conversation is going on somewhere in the app (the microphone is taken).
+    static private(set) var isActive = false
+
+    private var library: URL?
+    private var access = false
+    private var watching: AnyCancellable?
+    private var interruptions: NSObjectProtocol?
+
+    var isTalking: Bool {
+        guard let state = conversation?.state else { return false }
+        return state == .connecting || state == .listening
+    }
+
+    func start(_ entry: VideoDigestEntry, library: URL?, settings: AppSettings) {
+        guard !isTalking else { return }
+        problem = nil
+        // During a call iOS gives the microphone to the call alone.
+        guard !PhoneCall.isActive else {
+            problem = "A call is in progress: the microphone belongs to it."
+            return
+        }
+        do {
+            let talk = try settings.talkSettings()
+            release()
+            self.library = library
+            access = library?.startAccessingSecurityScopedResource() ?? false
+            let audio = LiveVoicePhoneAudio()
+            audio.onLevel = { [weak self] level in
+                Task { @MainActor in self?.level = level }
+            }
+            let conversation = try VideoConversation(folder: VideoDigestFolder(url: entry.folder), settings: talk, audio: audio)
+            conversation.onDemand = settings.talkOnDemand
+            // Counts and times only (the core never logs what is said or searched).
+            conversation.onEvent = { line in DictationEngine.log.info("\(line, privacy: .public)") }
+            self.conversation = conversation
+            // The buttons follow the conversation's state.
+            watching = conversation.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+            Self.isActive = true
+            UIApplication.shared.isIdleTimerDisabled = true
+            interruptions = NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: AVAudioSession.sharedInstance(), queue: .main) { [weak self] notification in
+                let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+                guard raw == AVAudioSession.InterruptionType.began.rawValue else { return }
+                // A call or another app took the microphone.
+                Task { @MainActor in self?.end() }
+            }
+            Task { await conversation.start() }
+        } catch {
+            release()
+            problem = error.localizedDescription
+        }
+    }
+
+    func end() {
+        conversation?.end()
+        level = 0
+        Self.isActive = false
+        UIApplication.shared.isIdleTimerDisabled = false
+        if let interruptions {
+            NotificationCenter.default.removeObserver(interruptions)
+            self.interruptions = nil
+        }
+        // The conversation is saved by now; the folder is no longer needed.
+        release()
+    }
+
+    private func release() {
+        if access {
+            library?.stopAccessingSecurityScopedResource()
+        }
+        access = false
+        library = nil
+    }
+
+    /// The search's numbers as typed, in force from the next search.
+    func applySearch(_ settings: AppSettings) {
+        guard let conversation, isTalking, let search = try? settings.searchSettings() else { return }
+        conversation.searchSettings = search
+    }
+}
+
+struct VideoTalkView: View {
+    let entry: VideoDigestEntry
+    let library: URL?
+    @EnvironmentObject private var settings: AppSettings
+    @EnvironmentObject private var meetings: MeetingSession
+    @EnvironmentObject private var engine: DictationEngine
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    @StateObject private var talk = VideoTalkPhone()
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 12) {
+                Picker("Voice model", selection: $settings.talkProviderRaw) {
+                    if settings.talkProvider == nil {
+                        Text("Choose…").tag("")
+                    }
+                    ForEach(LiveVoiceProvider.allCases, id: \.rawValue) { Text($0.title).tag($0.rawValue) }
+                }
+                .pickerStyle(.segmented)
+                .disabled(talk.isTalking)
+
+                HStack(spacing: 12) {
+                    if talk.isTalking {
+                        Button(role: .destructive) { talk.end() } label: {
+                            Label("End", systemImage: "stop.fill").frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        if let conversation = talk.conversation {
+                            MuteButton(conversation: conversation)
+                        }
+                    } else {
+                        Button {
+                            if meetings.isActive || engine.isBusy {
+                                talk.problem = "Finish the dictation or the meeting first: they use the microphone."
+                            } else {
+                                talk.start(entry, library: library, settings: settings)
+                            }
+                        } label: {
+                            Label("Talk", systemImage: "waveform.and.mic").frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(settings.talkProvider == nil)
+                    }
+                }
+
+                Toggle("Open the microphone only when I tap Speak", isOn: $settings.talkOnDemand)
+                    .font(.footnote)
+                    .onChange(of: settings.talkOnDemand) { _, on in talk.conversation?.onDemand = on }
+                if talk.isTalking, settings.talkOnDemand, let conversation = talk.conversation {
+                    SpeakButton(conversation: conversation)
+                }
+
+                DisclosureGroup("Web search") {
+                    number("Results of a search", $settings.searchResults)
+                    number("Results with their content", $settings.searchContents)
+                    number("Characters of a page, at most", $settings.searchCharacters)
+                }
+                .font(.footnote)
+
+                if let problem = talk.problem {
+                    Label(problem, systemImage: "exclamationmark.triangle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                }
+                if let conversation = talk.conversation {
+                    TalkTurns(conversation: conversation, level: talk.level)
+                } else {
+                    Text("The model gets this video's whole transcript and a web search. Speak when it says “Listening”; you can talk over it to interrupt. The conversation ends when you leave untype. Each minute is charged by the model's provider.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+            }
+            .padding()
+            .navigationTitle(entry.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        // No open microphone to a paid service once the sheet or the app is left.
+        .onDisappear { talk.end() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background {
+                talk.end()
+            }
+        }
+        .interactiveDismissDisabled(talk.isTalking)
+    }
+
+    private func number(_ label: String, _ text: Binding<String>) -> some View {
+        LabeledContent(label) {
+            TextField("", text: text)
+                .keyboardType(.numberPad)
+                .multilineTextAlignment(.trailing)
+                .frame(maxWidth: 90)
+                .onChange(of: text.wrappedValue) { talk.applySearch(settings) }
+        }
+    }
+}
+
+/// Opens the microphone for one question and closes it to send it.
+private struct SpeakButton: View {
+    @ObservedObject var conversation: VideoConversation
+
+    var body: some View {
+        Button {
+            conversation.speaking.toggle()
+        } label: {
+            Label(conversation.speaking ? "Send" : "Speak", systemImage: conversation.speaking ? "mic.fill" : "mic")
+                .font(.title3.weight(.semibold))
+                .frame(maxWidth: .infinity, minHeight: 44)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(conversation.speaking ? .red : .accentColor)
+        .disabled(conversation.state != .listening)
+    }
+}
+
+private struct MuteButton: View {
+    @ObservedObject var conversation: VideoConversation
+
+    var body: some View {
+        Toggle(isOn: $conversation.muted) {
+            Label("Mute", systemImage: conversation.muted ? "mic.slash.fill" : "mic.fill")
+        }
+        .toggleStyle(.button)
+        .buttonStyle(.bordered)
+    }
+}
+
+private struct TalkTurns: View {
+    @ObservedObject var conversation: VideoConversation
+    let level: Float
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Circle().fill(color).frame(width: 9, height: 9)
+                Text(status).font(.footnote)
+                if conversation.state == .listening, !conversation.muted {
+                    ProgressView(value: Double(min(1, level * 1.6))).frame(width: 80)
+                }
+                Spacer()
+            }
+            if let notice = conversation.notice {
+                Text(notice).font(.caption).foregroundStyle(.orange)
+            }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(conversation.turns.filter { !$0.text.isEmpty }) { turn in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(label(turn.role)).font(.caption).foregroundStyle(.secondary)
+                                Text(turn.text)
+                                    .font(turn.role == .tool ? .caption : .body)
+                                    .foregroundStyle(turn.role == .tool ? .secondary : .primary)
+                                    .textSelection(.enabled)
+                            }
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(turn.role == .user ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(turn.role == .tool ? 0.05 : 0.10), in: RoundedRectangle(cornerRadius: 8))
+                            .id(turn.id)
+                        }
+                    }
+                }
+                .onChange(of: conversation.turns) {
+                    if let last = conversation.turns.last {
+                        proxy.scrollTo(last.id, anchor: .bottom)
+                    }
+                }
+            }
+        }
+    }
+
+    private var status: String {
+        switch conversation.state {
+        case .idle: return ""
+        case .connecting: return "Connecting…"
+        case .listening:
+            if conversation.muted { return "Muted" }
+            if conversation.onDemand { return conversation.speaking ? "Listening to you: tap Send when done" : "Microphone closed: tap Speak" }
+            return "Listening"
+        case .ended(let reason): return reason.map { "Ended: \($0)" } ?? "Ended. The conversation is saved with the video."
+        }
+    }
+
+    private var color: Color {
+        switch conversation.state {
+        case .listening: return conversation.muted ? .orange : .green
+        case .connecting: return .yellow
+        default: return .secondary
+        }
+    }
+
+    private func label(_ role: VideoConversationTurn.Role) -> String {
+        switch role {
+        case .user: return "You"
+        case .model: return conversation.settings.provider.title
+        case .tool: return "Tool"
+        }
+    }
+}

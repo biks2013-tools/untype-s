@@ -12,6 +12,27 @@ struct UntypeApp: App {
         RecordMeetingIntent.start = {
             MeetingSession.shared.quickStartRequested = true
         }
+        // Setting the app up from the Mac it is paired with, so that keys and
+        // model names need no typing on the phone:
+        // `xcrun devicectl device process launch --environment-variables '{…}' com.biks2013.untype`
+        // with `UNTYPE_KEY_<name>` (stored in the Keychain under <name>) and
+        // `UNTYPE_PREF_<key>` (a preference of Settings, e.g. talk__geminiModel for talk.geminiModel).
+        // Only a developer tool on a trusted Mac can give a launch environment.
+        var stored: [String] = []
+        for (name, value) in ProcessInfo.processInfo.environment where !value.isEmpty {
+            if name.hasPrefix("UNTYPE_KEY_"), (try? KeychainStore.write(String(name.dropFirst(11)), value)) != nil {
+                stored.append(String(name.dropFirst(11)))
+            } else if name.hasPrefix("UNTYPE_PREF_") {
+                // A launch environment's names cannot have dots: `talk__provider` is `talk.provider`.
+                let key = String(name.dropFirst(12)).replacingOccurrences(of: "__", with: ".")
+                UserDefaults.standard.set(value, forKey: key)
+                stored.append(key)
+            }
+        }
+        if !stored.isEmpty {
+            // Names only, never a value: what the last setup from the Mac stored.
+            UserDefaults.standard.set(stored.sorted().joined(separator: ", "), forKey: "setup.lastStored")
+        }
         #if DEBUG && targetEnvironment(simulator)
         // Simulator runs only: keys given in the launch environment
         // (`SIMCTL_CHILD_SONIOX_API_KEY=… xcrun simctl launch …`) are stored,
@@ -106,7 +127,8 @@ struct RootView: View {
             }
             meetings.quickStartRequested = false
             tab = "meetings"
-            guard !meetings.isActive, !engine.isBusy else {
+            // A spoken conversation about a video has the microphone.
+            guard !meetings.isActive, !engine.isBusy, !VideoTalkPhone.isActive else {
                 return
             }
             Task { await meetings.start(settings: settings, transcribe: settings.meetingTranscript) }

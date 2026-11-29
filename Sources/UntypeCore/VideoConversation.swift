@@ -22,6 +22,15 @@ public struct VideoConversationSettings: Sendable, Equatable {
     public var searchKey: String
     public var search: WebSearchSettings
 
+    public init(provider: LiveVoiceProvider, model: String, apiKey: String, transcriptionModel: String?, searchKey: String, search: WebSearchSettings) {
+        self.provider = provider
+        self.model = model
+        self.apiKey = apiKey
+        self.transcriptionModel = transcriptionModel
+        self.searchKey = searchKey
+        self.search = search
+    }
+
     /// The provider the user chose, when one is set and known.
     public static func provider(in environment: [String: String]) -> LiveVoiceProvider? {
         environment[providerKey].flatMap { LiveVoiceProvider(rawValue: $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) }
@@ -95,7 +104,8 @@ public enum VideoConversationContext {
             "Answer in the language the user speaks (Greek when they speak Greek), even though the transcript may be in another language.",
             "Base every answer on the transcript below; when the transcript does not cover the question, say so, and then you may add what you know, marked as your own.",
             "When it helps, say at which minute of the video something is said (the times are in brackets).",
-            "Keep answers short, as in a conversation, unless the user asks for detail."
+            "Keep answers short, as in a conversation, unless the user asks for detail.",
+            "The microphone may also pick up other people talking near the user, a television or other sounds. Answer only what is addressed to you in this conversation; say nothing to speech that is clearly not."
         ]
         if tools.contains(where: { $0.name == "web_search" }) {
             lines.append("For what the transcript does not cover, or when the user asks you to look something up, use web_search (and web_page for a listed result whose content you still need). Say in a few words that you are searching before you call it, and say which site an answer comes from.")
@@ -176,7 +186,24 @@ public final class VideoConversation: ObservableObject {
     /// What went wrong on the way, when something did.
     @Published public private(set) var notice: String?
     @Published public var muted = false {
-        didSet { audio.isMuted = muted || dictating }
+        didSet { gate() }
+    }
+
+    /// The microphone is open only while the user says so (`speaking`): for
+    /// places where other people talk and the model would answer them.
+    @Published public var onDemand = false {
+        didSet { gate() }
+    }
+
+    /// With `onDemand`: the user is speaking to the model now.
+    @Published public var speaking = false {
+        didSet { gate() }
+    }
+
+    /// What the model hears: the microphone, or silence. Closing it after
+    /// speaking is what tells the model the question is over.
+    private func gate() {
+        audio.isMuted = muted || dictating || (onDemand && !speaking)
     }
 
     /// The user is dictating with untype: the model must not hear it.
@@ -184,7 +211,7 @@ public final class VideoConversation: ObservableObject {
     /// and what it says meanwhile is not played.
     public var dictating = false {
         didSet {
-            audio.isMuted = muted || dictating
+            gate()
             if dictating, !oldValue {
                 stopPlayback()
             }
@@ -236,6 +263,7 @@ public final class VideoConversation: ObservableObject {
             return
         }
         state = .connecting
+        gate()
         do {
             let current = self.current
             try await audio.start { pcm in current.session?.send(audio: pcm) }

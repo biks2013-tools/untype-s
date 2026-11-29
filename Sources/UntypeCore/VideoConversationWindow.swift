@@ -1,5 +1,6 @@
 #if os(macOS)
 import AppKit
+import Combine
 import Foundation
 import SwiftUI
 
@@ -26,12 +27,20 @@ final class VideoTalkModel: ObservableObject {
     @Published var results = 0
     @Published var contents = 0
     @Published var characters = 0
+    /// The microphone opens only on "Speak" (kept between conversations).
+    @Published var onDemand = UserDefaults.standard.bool(forKey: "untype.videoTalk.onDemand") {
+        didSet {
+            UserDefaults.standard.set(onDemand, forKey: "untype.videoTalk.onDemand")
+            conversation?.onDemand = onDemand
+        }
+    }
 
     var onEvent: (String) -> Void = { _ in }
     var dictating = false {
         didSet { conversation?.dictating = dictating }
     }
     private var loading = false
+    private var watching: AnyCancellable?
 
     var isTalking: Bool {
         guard let state = conversation?.state else { return false }
@@ -71,7 +80,10 @@ final class VideoTalkModel: ObservableObject {
             let conversation = try VideoConversation(folder: VideoDigestFolder(url: entry.folder), settings: settings, audio: audio)
             conversation.onEvent = { [weak self] line in self?.onEvent("diagnostic.info: [untype] \(line)") }
             conversation.dictating = dictating
+            conversation.onDemand = onDemand
             self.conversation = conversation
+            // The buttons follow the conversation's state.
+            watching = conversation.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
             Task {
                 await conversation.start()
                 removesEcho = audio.removesEcho
@@ -134,6 +146,15 @@ struct VideoConversationView: View {
             }
             .font(.callout)
             .help("How many results a search lists, for how many of the first ones the page content comes along, and the most characters of one page. Changes apply from the next search.")
+            HStack(spacing: 12) {
+                Toggle("Open the microphone only when I press Speak", isOn: $model.onDemand)
+                    .help("For a room where other people talk: the model hears nothing until you press Speak, and answers when you press it again.")
+                Spacer()
+                if model.isTalking, model.onDemand, let conversation = model.conversation {
+                    SpeakButton(conversation: conversation)
+                }
+            }
+            .font(.callout)
             if let conversation = model.conversation {
                 VideoConversationTurns(conversation: conversation, level: model.level, removesEcho: model.removesEcho)
             } else {
@@ -166,6 +187,24 @@ struct VideoConversationView: View {
                 .onChange(of: value.wrappedValue) { model.applySearch() }
             Text(label)
         }
+    }
+}
+
+/// Opens the microphone for one question and closes it to send it.
+private struct SpeakButton: View {
+    @ObservedObject var conversation: VideoConversation
+
+    var body: some View {
+        Button {
+            conversation.speaking.toggle()
+        } label: {
+            Label(conversation.speaking ? "Send (Space)" : "Speak (Space)", systemImage: conversation.speaking ? "mic.fill" : "mic")
+                .frame(minWidth: 130)
+        }
+        .keyboardShortcut(.space, modifiers: [])
+        .tint(conversation.speaking ? .red : .accentColor)
+        .buttonStyle(.borderedProminent)
+        .disabled(conversation.state != .listening)
     }
 }
 
@@ -233,7 +272,10 @@ private struct VideoConversationTurns: View {
         switch conversation.state {
         case .idle: return ""
         case .connecting: return "Connecting…"
-        case .listening: return conversation.muted ? "Muted" : "Listening"
+        case .listening:
+            if conversation.muted { return "Muted" }
+            if conversation.onDemand { return conversation.speaking ? "Listening to you: press Send when done" : "Microphone closed: press Speak" }
+            return "Listening"
         case .ended(let reason): return reason.map { "Ended: \($0)" } ?? "Ended. The conversation is saved in the video's folder."
         }
     }
