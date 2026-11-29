@@ -68,7 +68,9 @@ public enum WindowTextCollector {
         guard textRoles.contains(role), subrole != "AXSecureTextField", let value else {
             return nil
         }
-        let cleaned = value
+        // A terminal's empty cells come as U+0000 (see
+        // `TerminalPromptParser.spacesForEmptyCells`): spaces, not glue.
+        let cleaned = TerminalPromptParser.spacesForEmptyCells(value)
             .replacingOccurrences(of: "\u{FFFC}", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return cleaned.isEmpty ? nil : cleaned
