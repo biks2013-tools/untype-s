@@ -3,7 +3,8 @@
 ## Pending Items
 
 ### P2 - Channels from a text with YouTube links (FR-93): released in build 102, iPhone build 14 (2026-11-29)
-**Request** (user): send untype texts with references to YouTube videos, to pick channels from and add them to the followed ones. **Done:** core, Mac (Channels… → From a text; `untype video-channels`), iPhone build 14 (Channels → From a text; Share → untype → Find channels to follow); 620 tests; a real note through the command line gave the right channels. **Open:** the Mac sheet, the iPhone screen and the share path have not been run; the Mac needs build 102.
+**Request** (user): send untype texts with references to YouTube videos, to pick channels from and add them to the followed ones. **Done:** core, Mac (Channels… → From a text; `untype video-channels`), iPhone build 14 (Channels → From a text; Share → untype → Find channels to follow); 620 tests; a real note through the command line gave the right channels. **Open:** the iPhone screen and the share path have not been run.
+**Mac sheet, first use (2026-11-30):** a newsletter with links gave all 22 channels with the right counts, but the found list did not scroll inside the fixed-height sheet, so its header (Done) and the "Follow the N chosen" button were pushed out of sight. **Fix:** the found list scrolls in its own frame (at most 180 pt high) and All / None buttons sit beside Follow; released in build 103.
 
 ### P2 - A document from a conversation (FR-92, plan-084): released in build 102, iPhone build 14 (2026-11-29)
 **Release:** commit `9f21110`, Mac build 102 notarized (dmg SHA-256 `2b1bac8358d90bb34cc5d9250d30b77460dfc58f4cbd16c7c46e2a2425603cd5`), GitHub release `v0.1.0-b102`, cask `0.1.0,102`; with FR-93. `focused_input.ok=true` is still to be confirmed by the user (asked for builds 100, 101 and 102).

@@ -441,18 +441,32 @@ struct VideoChannelsView: View {
                         Text("A newsletter, notes, a list of links: the channels of the videos in it are found.").font(.caption).foregroundStyle(.secondary)
                     }
                     if let found = model.found {
-                        ForEach(found.channels) { item in
-                            let standing = model.standing(item.channel)
-                            Toggle(isOn: Binding(
-                                get: { model.chosen.contains(item.id) },
-                                set: { if $0 { model.chosen.insert(item.id) } else { model.chosen.remove(item.id) } }
-                            )) {
-                                Text(item.channel.name)
-                                    + Text("  \(item.mentions) in the text" + (standing == .following ? " · already followed" : standing == .muted ? " · muted" : "")).font(.caption).foregroundColor(.secondary)
+                        // A long list scrolls in its own frame, so the
+                        // sheet's header and the Follow button stay visible.
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(found.channels) { item in
+                                    let standing = model.standing(item.channel)
+                                    Toggle(isOn: Binding(
+                                        get: { model.chosen.contains(item.id) },
+                                        set: { if $0 { model.chosen.insert(item.id) } else { model.chosen.remove(item.id) } }
+                                    )) {
+                                        Text(item.channel.name)
+                                            + Text("  \(item.mentions) in the text" + (standing == .following ? " · already followed" : standing == .muted ? " · muted" : "")).font(.caption).foregroundColor(.secondary)
+                                    }
+                                    .disabled(standing == .following)
+                                }
                             }
-                            .disabled(standing == .following)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
+                        .frame(maxHeight: 180)
                         HStack {
+                            if !found.channels.isEmpty {
+                                Button("All") {
+                                    model.chosen = Set(found.channels.filter { model.standing($0.channel) != .following }.map(\.id))
+                                }
+                                Button("None") { model.chosen = [] }
+                            }
                             Button("Follow the \(model.chosen.count) chosen") {
                                 model.followChosen()
                                 if model.problem == nil {
