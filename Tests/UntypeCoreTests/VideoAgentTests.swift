@@ -1,0 +1,236 @@
+import Foundation
+import Testing
+@testable import UntypeCore
+
+// FR-91, plan-083: the video agent, followed and muted channels. Every
+// channel, video and address here is made up.
+
+private let alpha = VideoChannel(id: "UCaaaaaaaaaaaaaaaaaaaaaa", name: "Alpha Talks", since: Date(timeIntervalSince1970: 0))
+private let beta = VideoChannel(id: "UCbbbbbbbbbbbbbbbbbbbbbb", name: "Beta Lab", since: Date(timeIntervalSince1970: 0))
+
+private func object(_ json: String) -> [String: Any] {
+    (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] ?? [:]
+}
+
+private func library() throws -> URL {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("untype-agent-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    return url
+}
+
+@Test func followingMutingAndTopicsKeepEachChannelInOnePlace() throws {
+    var channels = VideoChannels()
+    channels.follow(alpha)
+    channels.follow(alpha)
+    channels.follow(beta)
+    #expect(channels.following.map(\.name) == ["Alpha Talks", "Beta Lab"])
+    // Muting takes it out of the followed ones; following it again unmutes it.
+    channels.mute(alpha)
+    #expect(channels.following == [beta])
+    #expect(channels.isMuted(alpha.id))
+    #expect(!channels.isMuted(nil))
+    channels.follow(alpha)
+    #expect(channels.muted.isEmpty)
+    channels.remove(beta.id)
+    #expect(channels.following == [alpha])
+    channels.addTopic(" AI agents ")
+    channels.addTopic("ai AGENTS")
+    channels.addTopic("")
+    #expect(channels.topics == ["AI agents"])
+    channels.removeTopic("AI Agents")
+    #expect(channels.topics.isEmpty)
+
+    let folder = try library()
+    defer { try? FileManager.default.removeItem(at: folder) }
+    #expect(try VideoChannels.load(folder) == VideoChannels())
+    try VideoChannels.update(folder) { $0.follow(alpha) }
+    let written = try VideoChannels.update(folder) { $0.mute(beta) }
+    #expect(try VideoChannels.load(folder) == written)
+    #expect(written.following == [alpha])
+    #expect(written.muted == [beta])
+}
+
+private let feed = """
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns="http://www.w3.org/2005/Atom">
+ <title>Alpha Talks</title>
+ <entry>
+  <id>yt:video:aaaaaaaaaa1</id><yt:videoId>aaaaaaaaaa1</yt:videoId><yt:channelId>UCaaaaaaaaaaaaaaaaaaaaaa</yt:channelId>
+  <title>Older &amp; wiser</title>
+  <author><name>Alpha Talks</name></author>
+  <published>2026-11-01T10:00:00+00:00</published>
+ </entry>
+ <entry>
+  <id>yt:video:aaaaaaaaaa2</id><yt:videoId>aaaaaaaaaa2</yt:videoId><yt:channelId>UCaaaaaaaaaaaaaaaaaaaaaa</yt:channelId>
+  <title>The newest one</title>
+  <author><name>Alpha Talks</name></author>
+  <published>2026-11-28T10:00:00+00:00</published>
+ </entry>
+</feed>
+"""
+
+@Test func aChannelsFeedGivesItsVideosNewestFirst() {
+    let videos = YouTubeChannels.parseFeed(Data(feed.utf8))
+    #expect(videos.map(\.id) == ["aaaaaaaaaa2", "aaaaaaaaaa1"])
+    #expect(videos[1].title == "Older & wiser")
+    #expect(videos[0].channel == "Alpha Talks")
+    #expect(videos[0].channelID == alpha.id)
+    #expect(videos[0].published == ISO8601DateFormatter().date(from: "2026-11-28T10:00:00Z"))
+    #expect(YouTubeChannels.parseFeed(Data("not a feed".utf8)).isEmpty)
+}
+
+@Test func aChannelIsFoundFromItsPageByTheCanonicalAddress() async throws {
+    // Another channel's id comes first in the page: the canonical address is the page's own.
+    let page = #"<html>{"channelId":"UCzzzzzzzzzzzzzzzzzzzzzz"}<link rel="canonical" href="https://www.youtube.com/channel/UCbbbbbbbbbbbbbbbbbbbbbb"><meta property="og:title" content="Beta &amp; Lab"></html>"#
+    #expect(YouTubeChannels.channel(inPage: page) .map { [$0.id, $0.name] } == [beta.id, "Beta & Lab"])
+    #expect(YouTubeChannels.channel(inPage: "<html></html>") == nil)
+
+    let http: WebSearchTool.HTTP = { request in
+        #expect(request.url?.absoluteString == "https://www.youtube.com/@betalab")
+        return (Data(page.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+    }
+    #expect(try await YouTubeChannels.resolve("https://www.youtube.com/@betalab", http: http).id == beta.id)
+    #expect(try await YouTubeChannels.resolve("@betalab", http: http).id == beta.id)
+    let fromVideo = try await YouTubeChannels.resolve("https://youtu.be/aaaaaaaaaa1", http: http) { id in
+        VideoInfo(id: id, url: "", title: "", channel: "Alpha Talks", durationSeconds: 0, description: "", chapters: [], thumbnailURL: "", channelID: alpha.id)
+    }
+    #expect(fromVideo.name == "Alpha Talks")
+    await #expect(throws: VideoDigestError.self) { try await YouTubeChannels.resolve("some words", http: http) }
+}
+
+/// A made-up YouTube and web search: the feed above for Alpha Talks, two
+/// topic results (one of Beta Lab), and the videos' details.
+private func tools(_ folder: URL, transcribed: @escaping @Sendable (String) -> Void = { _ in }) throws -> VideoAgentTools {
+    let http: WebSearchTool.HTTP = { request in
+        let address = request.url!.absoluteString
+        let body: Data
+        if address.contains("feeds/videos.xml") {
+            body = Data(feed.utf8)
+        } else if address.hasSuffix("/search") {
+            body = try JSONSerialization.data(withJSONObject: ["results": [
+                ["url": "https://www.youtube.com/watch?v=bbbbbbbbbb1", "title": "Agents at work - YouTube"],
+                ["url": "https://www.youtube.com/watch?v=aaaaaaaaaa2", "title": "The newest one - YouTube"],
+                ["url": "https://www.youtube.com/@betalab", "title": "A channel page"],
+                ["url": "https://www.youtube.com/watch?v=cccccccccc1", "title": "Somebody else - YouTube"]
+            ]])
+        } else {
+            body = Data("{}".utf8)
+        }
+        return (body, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+    }
+    let web = WebSearchTool(apiKey: "k", settings: try WebSearchSettings(results: 5, contents: 0, characters: 1_000), http: http)
+    return VideoAgentTools(
+        library: folder,
+        web: web,
+        transcribe: { url in
+            transcribed(url)
+            // What the pipeline leaves: a folder with the video's state and its transcript.
+            let made = try VideoDigestFolder.create(in: folder, title: "The newest one", start: Date(timeIntervalSince1970: 1_795_000_000))
+            let video = VideoInfo(id: "aaaaaaaaaa2", url: url, title: "The newest one", channel: "Alpha Talks", durationSeconds: 600, description: "", chapters: [], thumbnailURL: "", channelID: alpha.id)
+            let job = VideoDigestJob(request: VideoDigestRequest(url: url, language: nil, docx: false, output: .digest), video: video, source: .captions, stage: .transcribed, error: nil, device: "mac", started: Date(), updated: Date())
+            try VideoDigestInbox.encoder.encode(job).write(to: made.job)
+            let segment = MeetingSegment(startMs: 65_000, endMs: 69_000, side: .call, speaker: nil, language: "en", text: "the newest words")
+            try (String(decoding: try JSONEncoder().encode(segment), as: UTF8.self) + "\n").write(to: made.segments, atomically: true, encoding: .utf8)
+            return made.url
+        },
+        http: http,
+        details: { id in
+            let channel = id.hasPrefix("b") ? beta : id.hasPrefix("a") ? alpha : VideoChannel(id: "UCcccccccccccccccccccccc", name: "Gamma")
+            return VideoInfo(id: id, url: "", title: "Title of \(id)", channel: channel.name, durationSeconds: 600, description: "", chapters: [], thumbnailURL: "", channelID: channel.id)
+        },
+        now: { ISO8601DateFormatter().date(from: "2026-11-29T12:00:00Z")! }
+    )
+}
+
+@Test func newVideosComeFromFollowedChannelsAndTopicsWithoutMutedOnes() async throws {
+    let folder = try library()
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let agent = try tools(folder)
+
+    // Nothing followed, no topic: said, with what to do.
+    let empty = object(await agent.run(name: "new_videos", arguments: #"{"days":7}"#))
+    #expect((empty["videos"] as? [Any])?.isEmpty == true)
+    #expect((empty["note"] as? String)?.contains("follows no channel") == true)
+    #expect(object(await agent.run(name: "new_videos", arguments: "{}"))["error"] != nil)
+
+    try VideoChannels.update(folder) { $0.follow(alpha); $0.addTopic("agents") }
+    let week = object(await agent.run(name: "new_videos", arguments: #"{"days":7}"#))["videos"] as? [[String: Any]] ?? []
+    // The channel's video of the last week first; the same video found again by the topic is not repeated;
+    // the older one of the feed is too old; the channel page among the search results is no video.
+    #expect(week.map { $0["title"] as? String } == ["The newest one", "Title of bbbbbbbbbb1", "Title of cccccccccc1"])
+    #expect(week.map { $0["channel"] as? String } == ["Alpha Talks", "Beta Lab", "Gamma"])
+    #expect(week[0]["published"] as? String == "2026-11-28")
+    #expect(week[1]["found_by"] as? String == "the topic “agents”")
+
+    // Muting by the number of a listed video: named back, gone from the next list.
+    let muted = object(await agent.run(name: "mute_channel", arguments: #"{"number":2}"#))
+    #expect(muted["done"] as? String == "Beta Lab is now muted and no longer followed.")
+    let after = object(await agent.run(name: "new_videos", arguments: #"{"days":60}"#))["videos"] as? [[String: Any]] ?? []
+    #expect(after.map { $0["channel"] as? String } == ["Alpha Talks", "Alpha Talks", "Gamma"])
+
+    // By name, and by nothing at all when no video is open.
+    #expect(object(await agent.run(name: "follow_channel", arguments: #"{"channel":"gamma"}"#))["done"] as? String == "Gamma is now followed.")
+    #expect(object(await agent.run(name: "forget_channel", arguments: #"{"channel":"Beta"}"#))["done"] as? String == "Beta Lab is neither followed nor muted now.")
+    #expect(object(await agent.run(name: "mute_channel", arguments: "{}"))["error"] != nil)
+    #expect(object(await agent.run(name: "mute_channel", arguments: #"{"channel":"Nobody"}"#))["error"] != nil)
+    let lists = object(await agent.run(name: "list_channels", arguments: "{}"))
+    #expect(lists["following"] as? [String] == ["Alpha Talks", "Gamma"])
+    #expect(lists["muted"] as? [String] == [])
+    #expect(object(await agent.run(name: "remove_topic", arguments: #"{"topic":"AGENTS"}"#))["topics"] as? [String] == [])
+    // One topic asked for: the followed channels are not listed with it.
+    let topic = object(await agent.run(name: "new_videos", arguments: #"{"days":7,"topic":"robots"}"#))["videos"] as? [[String: Any]] ?? []
+    #expect(topic.allSatisfy { ($0["found_by"] as? String) == "the topic “robots”" })
+}
+
+@Test func openingAVideoTranscribesItOnceAndBringsItsTranscript() async throws {
+    let folder = try library()
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let asked = Asked()
+    let agent = try tools(folder) { asked.add($0) }
+    let opened = Asked()
+    agent.onOpened = { opened.add($0.url.lastPathComponent) }
+    try VideoChannels.update(folder) { $0.follow(alpha) }
+    _ = await agent.run(name: "new_videos", arguments: #"{"days":7}"#)
+
+    let first = object(await agent.run(name: "open_video", arguments: #"{"number":1}"#))
+    #expect(first["title"] as? String == "The newest one")
+    #expect(first["transcript"] as? String == "[1:05] the newest words")
+    #expect(asked.all == ["https://www.youtube.com/watch?v=aaaaaaaaaa2"])
+    #expect(opened.all.count == 1)
+
+    // Its channel is the one meant when none is named.
+    #expect(object(await agent.run(name: "mute_channel", arguments: "{}"))["done"] as? String == "Alpha Talks is now muted and no longer followed.")
+
+    // It is in the library now: listed there, opened by address, not transcribed again.
+    let have = object(await agent.run(name: "library_videos", arguments: "{}"))["videos"] as? [[String: Any]] ?? []
+    #expect(have.map { $0["title"] as? String } == ["The newest one"])
+    #expect(have[0]["ready_to_talk"] as? Bool == true)
+    #expect(object(await agent.run(name: "open_video", arguments: #"{"url":"https://youtu.be/aaaaaaaaaa2"}"#))["transcript"] != nil)
+    #expect(asked.all.count == 1)
+    #expect(object(await agent.run(name: "open_video", arguments: #"{"number":7}"#))["error"] != nil)
+    #expect(object(await agent.run(name: "open_video", arguments: "{}"))["error"] != nil)
+    // The web search is among the agent's tools.
+    #expect(agent.tools.map(\.name).contains("web_search"))
+    #expect(Set(agent.tools.map(\.name)).count == agent.tools.count)
+}
+
+private final class Asked: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String] = []
+    func add(_ value: String) { lock.withLock { values.append(value) } }
+    var all: [String] { lock.withLock { values } }
+}
+
+@MainActor @Test func theAgentsAnswersAreShownShort() {
+    #expect(VideoConversation.summary(of: #"{"videos":[{"number":1,"title":"The newest one","channel":"Alpha Talks"}],"note":"Nothing else."}"#) == "1. The newest one — Alpha Talks\nNothing else.")
+    #expect(VideoConversation.summary(of: #"{"title":"The newest one","transcript":"[1:05] words"}"#) == "The newest one [transcript: 12 characters]")
+    #expect(VideoConversation.summary(of: #"{"done":"Beta Lab is now muted and no longer followed.","following":1,"muted":1}"#) == "Beta Lab is now muted and no longer followed.")
+    #expect(VideoConversation.summary(of: #"{"following":["Alpha Talks"],"muted":[],"topics":["agents"]}"#) == "following: Alpha Talks\nmuted: none\ntopics: agents")
+}
+
+@Test func aVideosChannelIdIsKeptAndOldFoldersReadWithoutIt() throws {
+    let old = #"{"id":"aaaaaaaaaa1","url":"u","title":"t","channel":"Alpha Talks","durationSeconds":1,"description":"","chapters":[],"thumbnailURL":""}"#
+    #expect(try JSONDecoder().decode(VideoInfo.self, from: Data(old.utf8)).channelID == nil)
+    let player = #"{"playabilityStatus":{"status":"OK"},"videoDetails":{"title":"t","author":"Alpha Talks","channelId":"UCaaaaaaaaaaaaaaaaaaaaaa","lengthSeconds":"60"}}"#
+    #expect(try YouTubeVideo.parsePlayer(Data(player.utf8), id: "aaaaaaaaaa1").0.channelID == alpha.id)
+}

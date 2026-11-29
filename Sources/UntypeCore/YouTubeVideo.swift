@@ -79,7 +79,8 @@ public enum YouTubeVideo {
             description: description,
             chapters: VideoInfo.chapters(in: description),
             thumbnailURL: "https://img.youtube.com/vi/\(id)/hqdefault.jpg",
-            spokenLanguage: originalAudioLanguage(json)
+            spokenLanguage: originalAudioLanguage(json),
+            channelID: details["channelId"] as? String
         )
         let renderer = (json["captions"] as? [String: Any])?["playerCaptionsTracklistRenderer"] as? [String: Any]
         let tracks = (renderer?["captionTracks"] as? [[String: Any]] ?? []).compactMap { track -> YouTubeCaptionTrack? in

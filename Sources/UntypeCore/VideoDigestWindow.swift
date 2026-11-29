@@ -35,11 +35,75 @@ public final class VideoDigestModel: ObservableObject {
 
     /// Opens the conversation window on a video.
     public func talk(about entry: VideoDigestEntry) {
+        conversationWindow().show(entry)
+    }
+
+    /// Opens the conversation window on the video agent (FR-91): new videos,
+    /// a chosen one transcribed and talked about, followed and muted channels.
+    public func talkToAgent() {
+        do {
+            conversationWindow().showAgent(library: try settings().library)
+        } catch {
+            problem = error.localizedDescription
+        }
+    }
+
+    private func conversationWindow() -> VideoConversationWindowController {
         let window = talkWindow ?? VideoConversationWindowController()
         talkWindow = window
         window.model.onEvent = onEvent
         window.model.dictating = dictating
-        window.show(entry)
+        window.model.transcribe = { [weak self] url in
+            guard let self else { throw VideoDigestError.configuration("untype is closing.") }
+            return try await self.transcribe(url)
+        }
+        window.model.changed = { [weak self] in
+            Task { @MainActor in self?.refresh() }
+        }
+        return window
+    }
+
+    /// The library's folder, for the channels sheet; nil (with the reason shown) when it is not set.
+    public func library() -> URL? {
+        do {
+            return try settings().library
+        } catch {
+            problem = error.localizedDescription
+            return nil
+        }
+    }
+
+    /// Only a video's transcript, from its captions, for the agent: through
+    /// this model, so the list shows it being made and nothing else starts meanwhile.
+    func transcribe(_ url: String) async throws -> URL {
+        guard running == nil else {
+            throw VideoDigestError.configuration("untype is making another video now. Try again when it is done.")
+        }
+        running = url
+        progress = "Reading the captions"
+        defer {
+            running = nil
+            progress = ""
+            if let settings = try? settings() {
+                entries = VideoDigestEntry.all(in: settings.library)
+            }
+            if !queue.isEmpty {
+                Task { await runNext() }
+            }
+        }
+        let settings = try settings()
+        guard let llmConfig else {
+            throw VideoDigestError.configuration("No language model is set for the digest.")
+        }
+        let pipeline = VideoDigestPipeline(
+            media: YtDlpMediaSource(settings: settings),
+            analyzer: VideoDigestAnalyzer(llm: try llmConfig()),
+            transcriber: nil,
+            device: "mac",
+            onEvent: { [weak self] line in Task { @MainActor in self?.onEvent("diagnostic.info: [untype] \(line)") } }
+        )
+        try FileManager.default.createDirectory(at: settings.library, withIntermediateDirectories: true)
+        return try await pipeline.transcribe(VideoDigestRequest(url: url, language: language.isEmpty ? nil : language, docx: docx, output: output), library: settings.library, progress: { _ in }).url
     }
 
     /// The user is dictating with untype: a conversation's model must not hear it.
@@ -189,6 +253,7 @@ public final class VideoDigestModel: ObservableObject {
 struct VideoDigestView: View {
     @ObservedObject var model: VideoDigestModel
     @State private var deleting: VideoDigestEntry?
+    @State private var channelsLibrary: LibraryFolder?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -241,7 +306,14 @@ struct VideoDigestView: View {
                 .background(.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
             }
             Divider()
-            Text("Videos").font(.headline)
+            HStack {
+                Text("Videos").font(.headline)
+                Spacer()
+                Button("Channels…") { channelsLibrary = model.library().map(LibraryFolder.init) }
+                    .help("The YouTube channels you follow, the muted ones and your topics")
+                Button { model.talkToAgent() } label: { Label("Agent", systemImage: "waveform.and.mic") }
+                    .help("Ask by voice for new videos of your channels and topics, have one transcribed and talk about it")
+            }
             List(model.entries) { entry in
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
@@ -310,6 +382,9 @@ struct VideoDigestView: View {
         .padding(16)
         .frame(minWidth: 560, minHeight: 420)
         .onAppear { model.refresh() }
+        .sheet(item: $channelsLibrary) { library in
+            VideoChannelsView(model: VideoChannelsModel(library: library.url)) { channelsLibrary = nil }
+        }
     }
 
     private func status(_ entry: VideoDigestEntry) -> String {
@@ -318,6 +393,105 @@ struct VideoDigestView: View {
             return "Stopped: \(error)"
         }
         return entry.stage == .done ? date : "\(entry.stage.rawValue) · \(date)"
+    }
+}
+
+/// The library's folder as a sheet's item.
+private struct LibraryFolder: Identifiable {
+    let url: URL
+    var id: String { url.path }
+}
+
+/// The followed and muted channels and the topics (FR-91).
+struct VideoChannelsView: View {
+    @StateObject var model: VideoChannelsModel
+    let close: () -> Void
+    @State private var address = ""
+    @State private var topic = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Channels and topics").font(.headline)
+                Spacer()
+                Button("Done", action: close).keyboardShortcut(.defaultAction)
+            }
+            HStack {
+                TextField("A channel's address, its handle (@name) or the address of one of its videos", text: $address)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit(follow)
+                if model.working { ProgressView().controlSize(.small) }
+                Button("Follow", action: follow).disabled(address.trimmingCharacters(in: .whitespaces).isEmpty || model.working)
+            }
+            if let problem = model.problem {
+                Text(problem).font(.callout).foregroundStyle(.orange).textSelection(.enabled)
+            }
+            List {
+                Section("Following") {
+                    if model.channels.following.isEmpty { Text("No channel yet.").foregroundStyle(.secondary) }
+                    ForEach(model.channels.following) { channel in
+                        row(channel) {
+                            Button("Mute") { model.mute(channel) }.help("Its videos are never listed again")
+                            Button("Remove") { model.forget(channel) }
+                        }
+                    }
+                }
+                Section("Muted") {
+                    if model.channels.muted.isEmpty { Text("No channel is muted.").foregroundStyle(.secondary) }
+                    ForEach(model.channels.muted) { channel in
+                        row(channel) {
+                            Button("Follow") { model.follow(channel) }
+                            Button("Unmute") { model.forget(channel) }
+                        }
+                    }
+                }
+                Section("Topics") {
+                    ForEach(model.channels.topics, id: \.self) { topic in
+                        HStack {
+                            Text(topic)
+                            Spacer()
+                            Button("Remove") { model.removeTopic(topic) }
+                        }
+                    }
+                    HStack {
+                        TextField("A topic to look for, as search terms", text: $topic)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit(addTopic)
+                        Button("Add", action: addTopic).disabled(topic.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+                }
+            }
+            .listStyle(.inset)
+            Text("The agent lists the new videos of the followed channels and what the web search finds for the topics, never those of a muted channel. You can also ask it to follow or mute the channel of a video. The lists are in the library, shared with the iPhone.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(16)
+        .frame(width: 560, height: 520)
+    }
+
+    private func row<Buttons: View>(_ channel: VideoChannel, @ViewBuilder buttons: () -> Buttons) -> some View {
+        HStack {
+            Text(channel.name)
+            Spacer()
+            buttons()
+        }
+        .contextMenu {
+            Button("Open on YouTube") { NSWorkspace.shared.open(URL(string: "https://www.youtube.com/channel/\(channel.id)")!) }
+        }
+    }
+
+    private func follow() {
+        let text = address
+        Task {
+            await model.follow(text)
+            if model.problem == nil { address = "" }
+        }
+    }
+
+    private func addTopic() {
+        model.addTopic(topic)
+        topic = ""
     }
 }
 

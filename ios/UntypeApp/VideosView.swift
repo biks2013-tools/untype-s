@@ -182,6 +182,40 @@ final class VideoDigestPhone: ObservableObject {
         Task { await runHere(nil, resume: entry.folder, adding: output, settings: settings) }
     }
 
+    /// Only a video's transcript, from its captions, for the agent (FR-91):
+    /// through this model, so the list shows it and nothing else starts meanwhile.
+    func transcribe(_ url: String, settings: AppSettings) async throws -> URL {
+        guard let library else {
+            throw AppError("Choose the videos folder first.")
+        }
+        guard running == nil else {
+            throw AppError("untype is making another video now. Try again when it is done.")
+        }
+        let llm: LLMConfig
+        do {
+            llm = try settings.modelConfig(systemPrompt: "")
+        } catch {
+            throw AppError("Videos use the model of Refine and Translate: \(error.localizedDescription)")
+        }
+        running = url
+        progress = "Reading the captions"
+        let access = library.startAccessingSecurityScopedResource()
+        defer {
+            if access { library.stopAccessingSecurityScopedResource() }
+            running = nil
+            progress = ""
+            refresh()
+        }
+        let pipeline = VideoDigestPipeline(
+            media: CaptionsOnlyMediaSource(),
+            analyzer: VideoDigestAnalyzer(llm: llm),
+            transcriber: nil,
+            device: "iphone",
+            onEvent: { line in DictationEngine.log.info("\(line, privacy: .public)") }
+        )
+        return try await pipeline.transcribe(VideoDigestRequest(url: url, language: language.isEmpty ? nil : language, docx: docx, output: output), library: library, progress: { _ in }).url
+    }
+
     /// Here, from the captions; the app is kept awake and in front meanwhile.
     private func runHere(_ request: VideoDigestRequest?, resume: URL? = nil, adding: VideoDigestOutput? = nil, settings: AppSettings) async {
         guard let library else {
@@ -242,6 +276,8 @@ struct VideosView: View {
     @State private var showing: VideoDigestEntry?
     @State private var deleting: VideoDigestEntry?
     @State private var talking: VideoDigestEntry?
+    @State private var agent = false
+    @State private var channels = false
 
     var body: some View {
         NavigationStack {
@@ -363,6 +399,12 @@ struct VideosView: View {
                     Button { picking = true } label: { Image(systemName: "folder") }
                         .accessibilityLabel("Choose the videos folder")
                 }
+                ToolbarItemGroup(placement: .topBarLeading) {
+                    Button { agent = true } label: { Label("Agent", systemImage: "waveform.and.mic") }
+                        .disabled(model.library == nil)
+                    Button { channels = true } label: { Label("Channels", systemImage: "list.star") }
+                        .disabled(model.library == nil)
+                }
             }
             .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
                 if case .success(let url) = result {
@@ -385,6 +427,17 @@ struct VideosView: View {
             }
             .sheet(item: $talking) { entry in
                 VideoTalkView(entry: entry, library: model.library)
+            }
+            .sheet(isPresented: $agent) {
+                VideoTalkView(entry: nil, library: model.library)
+            }
+            .sheet(isPresented: $channels) {
+                if let library = model.library {
+                    ChannelsView(model: VideoChannelsModel(library: library) {
+                        let access = library.startAccessingSecurityScopedResource()
+                        return { if access { library.stopAccessingSecurityScopedResource() } }
+                    })
+                }
             }
         }
     }
@@ -468,4 +521,89 @@ private struct WebPage: UIViewRepresentable {
     }
 
     func updateUIView(_ view: WKWebView, context: Context) {}
+}
+
+/// The followed and muted channels and the topics (FR-91).
+struct ChannelsView: View {
+    @StateObject var model: VideoChannelsModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var address = ""
+    @State private var topic = ""
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    TextField("Channel address, @handle or a video's address", text: $address)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .onSubmit(follow)
+                    Button {
+                        address = UIPasteboard.general.string ?? ""
+                    } label: { Label("Paste", systemImage: "doc.on.clipboard") }
+                    Button(action: follow) {
+                        HStack {
+                            Text("Follow")
+                            if model.working { Spacer(); ProgressView() }
+                        }
+                    }
+                    .disabled(address.trimmingCharacters(in: .whitespaces).isEmpty || model.working)
+                    if let problem = model.problem {
+                        Text(problem).font(.footnote).foregroundStyle(.orange)
+                    }
+                }
+                Section("Following") {
+                    if model.channels.following.isEmpty { Text("No channel yet.").foregroundStyle(.secondary) }
+                    ForEach(model.channels.following) { channel in
+                        Text(channel.name)
+                            .swipeActions {
+                                Button("Remove", role: .destructive) { model.forget(channel) }
+                                Button("Mute") { model.mute(channel) }.tint(.orange)
+                            }
+                    }
+                }
+                Section("Muted") {
+                    if model.channels.muted.isEmpty { Text("No channel is muted.").foregroundStyle(.secondary) }
+                    ForEach(model.channels.muted) { channel in
+                        Text(channel.name)
+                            .swipeActions {
+                                Button("Unmute") { model.forget(channel) }
+                                Button("Follow") { model.follow(channel) }.tint(.green)
+                            }
+                    }
+                }
+                Section {
+                    ForEach(model.channels.topics, id: \.self) { topic in
+                        Text(topic)
+                            .swipeActions { Button("Remove", role: .destructive) { model.removeTopic(topic) } }
+                    }
+                    HStack {
+                        TextField("A topic, as search terms", text: $topic).onSubmit(addTopic)
+                        Button("Add", action: addTopic).disabled(topic.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+                } header: {
+                    Text("Topics")
+                } footer: {
+                    Text("The agent lists the new videos of the followed channels and what the web search finds for the topics, never those of a muted channel. Swipe a line to change it; you can also ask the agent to follow or mute the channel of a video. Shared with the Mac.")
+                }
+            }
+            .navigationTitle("Channels")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .refreshable { model.reload() }
+        }
+    }
+
+    private func follow() {
+        let text = address
+        Task {
+            await model.follow(text)
+            if model.problem == nil { address = "" }
+        }
+    }
+
+    private func addTopic() {
+        model.addTopic(topic)
+        topic = ""
+    }
 }

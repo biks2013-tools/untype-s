@@ -54,7 +54,9 @@ public struct WebSearchSettings: Sendable, Equatable {
 /// of results with the page content of the first ones; `web_page` gives the
 /// content of another listed result. Search and page reading by Tavily.
 /// One instance per conversation: it remembers which addresses it listed.
-public final class WebSearchTool: @unchecked Sendable {
+public final class WebSearchTool: LiveVoiceToolbox, @unchecked Sendable {
+    public var tools: [LiveVoiceTool] { Self.tools }
+
     public typealias HTTP = @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
 
     public static let tools = [
@@ -113,6 +115,19 @@ public final class WebSearchTool: @unchecked Sendable {
             }
         } catch {
             return LiveVoiceWire.json(["error": error.localizedDescription])
+        }
+    }
+
+    /// YouTube videos about a topic published in about the last `days`
+    /// days, as the web search finds them (FR-91): ids and titles only.
+    public func youtube(_ topic: String, days: Int) async throws -> [(id: String, title: String)] {
+        let range = days <= 1 ? "day" : days <= 7 ? "week" : days <= 31 ? "month" : "year"
+        let answer = try await call("search", ["query": topic, "max_results": settings.results, "include_domains": ["youtube.com"], "time_range": range])
+        var seen = Set<String>()
+        return (answer["results"] as? [[String: Any]] ?? []).compactMap { result -> (id: String, title: String)? in
+            guard let address = result["url"] as? String, address.contains("watch"), let id = YouTubeVideo.videoID(from: address), seen.insert(id).inserted else { return nil }
+            let title = (result["title"] as? String ?? id).replacingOccurrences(of: " - YouTube", with: "")
+            return (id, title)
         }
     }
 

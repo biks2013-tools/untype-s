@@ -13,8 +13,11 @@ public struct VideoInfo: Codable, Sendable, Equatable {
     /// The language of the video's own audio (not of a dubbed track), when
     /// YouTube says it.
     public var spokenLanguage: String?
+    /// The channel's id (`UC…`), for following or muting it (FR-91); nil in
+    /// folders made before it was kept.
+    public var channelID: String?
 
-    public init(id: String, url: String, title: String, channel: String, durationSeconds: Int, description: String, chapters: [VideoChapter], thumbnailURL: String, spokenLanguage: String? = nil) {
+    public init(id: String, url: String, title: String, channel: String, durationSeconds: Int, description: String, chapters: [VideoChapter], thumbnailURL: String, spokenLanguage: String? = nil, channelID: String? = nil) {
         self.id = id
         self.url = url
         self.title = title
@@ -24,6 +27,7 @@ public struct VideoInfo: Codable, Sendable, Equatable {
         self.chapters = chapters
         self.thumbnailURL = thumbnailURL
         self.spokenLanguage = spokenLanguage
+        self.channelID = channelID
     }
 
     /// Chapters written in the description as `0:00 Title` / `1:02:03 Title`

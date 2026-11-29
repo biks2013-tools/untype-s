@@ -152,6 +152,24 @@ public struct VideoConversationRecord: Codable, Sendable, Equatable {
     public var turns: [VideoConversationTurn]
 }
 
+extension VideoConversationRecord {
+    /// A saved conversation with its file, for a list.
+    public struct Saved: Identifiable, Sendable, Equatable {
+        public let file: URL
+        public let record: VideoConversationRecord
+        public var id: String { file.path }
+    }
+
+    /// The conversations kept in a folder (a video's `.conversations`, or the agent's), newest first.
+    public static func all(in folder: URL) -> [Saved] {
+        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+        return files.filter { $0.pathExtension == "json" }.compactMap { file in
+            (try? VideoDigestInbox.decoder.decode(VideoConversationRecord.self, from: Data(contentsOf: file))).map { Saved(file: file, record: $0) }
+        }
+        .sorted { $0.record.started > $1.record.started }
+    }
+}
+
 extension VideoDigestFolder {
     /// The spoken conversations about the video, one file each (FR-90).
     public var conversations: URL { file(".conversations") }
@@ -223,9 +241,11 @@ public final class VideoConversation: ObservableObject {
     /// Counts and times only: never what was said or searched.
     public var onEvent: (String) -> Void = { _ in }
 
-    private let folder: VideoDigestFolder
+    /// Where the conversation is kept: every folder gets the same file.
+    private var keptIn: [URL]
     private let instruction: String
     private let audio: LiveVoiceAudio
+    private let toolbox: LiveVoiceToolbox
     private let search: WebSearchTool
     private let urlSession: URLSession
     private let started = Date()
@@ -242,15 +262,40 @@ public final class VideoConversation: ObservableObject {
     private var answers = 0
     private var toolCalls = 0
 
-    /// Throws when the video has no transcript here or it is too long.
-    public init(folder: VideoDigestFolder, settings: VideoConversationSettings, audio: LiveVoiceAudio, searchHTTP: @escaping WebSearchTool.HTTP = WebSearchTool.live, urlSession: URLSession = .shared) throws {
-        self.folder = folder
+    /// About one video (FR-90). Throws when the video has no transcript here or it is too long.
+    public convenience init(folder: VideoDigestFolder, settings: VideoConversationSettings, audio: LiveVoiceAudio, searchHTTP: @escaping WebSearchTool.HTTP = WebSearchTool.live, urlSession: URLSession = .shared) throws {
+        let search = WebSearchTool(apiKey: settings.searchKey, settings: settings.search, http: searchHTTP)
+        let (title, instruction) = try VideoConversationContext.instruction(for: folder, tools: WebSearchTool.tools)
+        self.init(title: title, instruction: instruction, toolbox: search, search: search, keptIn: folder.conversations, settings: settings, audio: audio, urlSession: urlSession)
+    }
+
+    /// With any instruction and tools (the video agent, FR-91). `search`:
+    /// the web search among the tools, whose sizes can change while talking.
+    /// `keptIn`: the folder that gets the conversation's file.
+    public init(title: String, instruction: String, toolbox: LiveVoiceToolbox, search: WebSearchTool, keptIn: URL, settings: VideoConversationSettings, audio: LiveVoiceAudio, urlSession: URLSession = .shared) {
+        self.title = title
+        self.instruction = instruction
+        self.toolbox = toolbox
+        self.search = search
+        self.keptIn = [keptIn]
         self.settings = settings
         self.audio = audio
         self.urlSession = urlSession
-        search = WebSearchTool(apiKey: settings.searchKey, settings: settings.search, http: searchHTTP)
-        (title, instruction) = try VideoConversationContext.instruction(for: folder, tools: WebSearchTool.tools)
     }
+
+    /// The conversation is also kept in this folder from now on (a video
+    /// the agent opened keeps the conversation about it).
+    public func alsoKeep(in folder: URL) {
+        guard !keptIn.contains(folder) else {
+            return
+        }
+        keptIn.append(folder)
+        save()
+    }
+
+    /// Nothing is in progress since then: no answer being given, no tool running.
+    @Published public private(set) var quietSince: Date?
+    private var toolsRunning = 0
 
     /// The search's numbers, changeable while talking.
     public var searchSettings: WebSearchSettings {
@@ -271,7 +316,7 @@ public final class VideoConversation: ObservableObject {
             state = .ended(error.localizedDescription)
             return
         }
-        onEvent("video talk: started with \(settings.provider.rawValue), about \(VideoConversationContext.estimatedTokens(instruction)) tokens of transcript")
+        onEvent("video talk: started with \(settings.provider.rawValue), about \(VideoConversationContext.estimatedTokens(instruction)) tokens to start with")
         connect()
     }
 
@@ -286,7 +331,7 @@ public final class VideoConversation: ObservableObject {
 
     private func connect() {
         let session = LiveVoiceSession(
-            .init(provider: settings.provider, model: settings.model, apiKey: settings.apiKey, transcriptionModel: settings.transcriptionModel, instruction: instruction, tools: WebSearchTool.tools, resumeHandle: resumeHandle),
+            .init(provider: settings.provider, model: settings.model, apiKey: settings.apiKey, transcriptionModel: settings.transcriptionModel, instruction: instruction, tools: toolbox.tools, resumeHandle: resumeHandle),
             urlSession: urlSession
         )
         current.session = session
@@ -300,6 +345,14 @@ public final class VideoConversation: ObservableObject {
     private func handle(_ event: LiveVoiceEvent, from session: LiveVoiceSession) {
         guard session === current.session else {
             return
+        }
+        switch event {
+        case .turnComplete where toolsRunning == 0:
+            quietSince = Date()
+        case .ready, .resumeHandle, .goingAway, .closed, .failure, .turnComplete:
+            break
+        default:
+            quietSince = nil
         }
         switch event {
         case .ready:
@@ -387,14 +440,16 @@ public final class VideoConversation: ObservableObject {
 
     private func run(_ calls: [LiveVoiceToolCall], on session: LiveVoiceSession) {
         let entries = calls.map { ($0, add(.tool, "\($0.name) \($0.arguments)")) }
-        Task { [weak self, search] in
+        toolsRunning += 1
+        Task { [weak self, toolbox] in
             var results: [(call: LiveVoiceToolCall, output: String)] = []
             for (call, index) in entries {
                 let began = Date()
-                let output = await search.run(name: call.name, arguments: call.arguments)
+                let output = await toolbox.run(name: call.name, arguments: call.arguments)
                 results.append((call, output))
                 self?.finished(call, output: output, turn: index, seconds: Date().timeIntervalSince(began))
             }
+            self?.toolsRunning -= 1
             session.send(toolResults: results)
         }
     }
@@ -424,6 +479,21 @@ public final class VideoConversation: ObservableObject {
         if let content = object["content"] as? String {
             return "\(object["url"] as? String ?? "") [content: \(content.count.formatted()) characters]"
         }
+        if let videos = object["videos"] as? [[String: Any]] {
+            let lines = videos.map { "\($0["number"] as? Int ?? 0). \($0["title"] as? String ?? "") — \($0["channel"] as? String ?? "")" }
+            return (lines + [object["note"] as? String].compactMap { $0 }).joined(separator: "\n")
+        }
+        if let transcript = object["transcript"] as? String {
+            return "\(object["title"] as? String ?? "") [transcript: \(transcript.count.formatted()) characters]"
+        }
+        if let done = object["done"] as? String {
+            return done
+        }
+        if object["following"] != nil || object["topics"] != nil {
+            return ["following", "muted", "topics"].compactMap { key in
+                (object[key] as? [String]).map { "\(key): \($0.isEmpty ? "none" : $0.joined(separator: ", "))" }
+            }.joined(separator: "\n")
+        }
         return "\(output.count) characters"
     }
 
@@ -443,7 +513,7 @@ public final class VideoConversation: ObservableObject {
 
     /// Where this conversation is kept.
     public var file: URL {
-        folder.conversations.appendingPathComponent(Self.stamp.string(from: started) + ".json")
+        keptIn[0].appendingPathComponent(Self.stamp.string(from: started) + ".json")
     }
 
     private static let stamp: DateFormatter = {
@@ -459,9 +529,15 @@ public final class VideoConversation: ObservableObject {
             return
         }
         do {
-            try FileManager.default.createDirectory(at: folder.conversations, withIntermediateDirectories: true)
-            let record = VideoConversationRecord(provider: settings.provider, model: settings.model, started: started, turns: said)
-            try VideoDigestInbox.encoder.encode(record).write(to: file, options: .atomic)
+            let record = try VideoDigestInbox.encoder.encode(VideoConversationRecord(provider: settings.provider, model: settings.model, started: started, turns: said))
+            for (index, folder) in keptIn.enumerated() {
+                // A video deleted meanwhile must not come back as a folder with only this file in it.
+                if index > 0, !FileManager.default.fileExists(atPath: folder.deletingLastPathComponent().path) {
+                    continue
+                }
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                try record.write(to: folder.appendingPathComponent(file.lastPathComponent), options: .atomic)
+            }
         } catch {
             notice = "The conversation could not be saved: \(error.localizedDescription)"
         }
@@ -483,15 +559,20 @@ private final class SessionBox: @unchecked Sendable {
 /// (`untype video-talk --audio-file`): the file once, at the pace it was
 /// spoken, then silence. What the model says is counted, not played.
 public final class LiveVoiceFileAudio: LiveVoiceAudio, @unchecked Sendable {
-    private let pcm: Data
     private let lock = NSLock()
+    private var waiting = Data()
     private var feeding: Task<Void, Never>?
     private var played = 0
     public var isMuted = false
 
     /// `pcm`: PCM16 mono at `LiveVoice.sampleRate`.
-    public init(pcm: Data) {
-        self.pcm = pcm
+    public init(pcm: Data = Data()) {
+        waiting = pcm
+    }
+
+    /// A recording to play to the model after what is waiting.
+    public func say(_ pcm: Data) {
+        lock.withLock { waiting.append(pcm) }
     }
 
     /// Seconds of the model's speech received.
@@ -500,15 +581,17 @@ public final class LiveVoiceFileAudio: LiveVoiceAudio, @unchecked Sendable {
     }
 
     public func start(microphone: @escaping @Sendable (Data) -> Void) async throws {
-        let pcm = self.pcm
         let chunk = LiveVoice.sampleRate * 2 / 10
-        feeding = Task {
+        feeding = Task { [weak self] in
             // The connection needs a moment before audio is accepted.
             try? await Task.sleep(nanoseconds: 2_500_000_000)
-            var offset = 0
-            while !Task.isCancelled {
-                microphone(offset < pcm.count ? pcm.subdata(in: offset..<min(pcm.count, offset + chunk)) : Data(count: chunk))
-                offset += chunk
+            while !Task.isCancelled, let self {
+                let piece = self.lock.withLock { () -> Data in
+                    let piece = self.waiting.prefix(chunk)
+                    self.waiting.removeFirst(piece.count)
+                    return Data(piece)
+                }
+                microphone(piece.count == chunk ? piece : piece + Data(count: chunk - piece.count))
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
         }

@@ -8,6 +8,17 @@ import SwiftUI
 @MainActor
 final class VideoTalkModel: ObservableObject {
     @Published var entry: VideoDigestEntry?
+    /// The video agent's conversation, not about one video (FR-91): the library it works in.
+    @Published private(set) var agentLibrary: URL?
+    /// The conversations kept for this video (or for the agent), newest first.
+    @Published private(set) var earlier: [VideoConversationRecord.Saved] = []
+    /// An earlier conversation being read.
+    @Published var reading: VideoConversationRecord.Saved?
+    /// The host's way to transcribe a video for the agent, and to hear that lists changed.
+    var transcribe: VideoAgentTools.Transcribe?
+    var changed: (@Sendable () -> Void)?
+
+    var title: String { agentLibrary != nil ? "Video agent" : entry?.title ?? "" }
     /// nil until the user chooses one (none is assumed).
     @Published var provider: LiveVoiceProvider? {
         didSet {
@@ -49,12 +60,40 @@ final class VideoTalkModel: ObservableObject {
 
     /// Opens on a video; a conversation about another one ends first.
     func open(_ entry: VideoDigestEntry) {
-        if self.entry?.id != entry.id {
+        if self.entry?.id != entry.id || agentLibrary != nil {
             end()
             conversation = nil
             problem = nil
         }
         self.entry = entry
+        agentLibrary = nil
+        prepare()
+    }
+
+    /// Opens on the video agent.
+    func openAgent(library: URL) {
+        if agentLibrary == nil {
+            end()
+            conversation = nil
+            problem = nil
+        }
+        entry = nil
+        agentLibrary = library
+        prepare()
+    }
+
+    private var conversationsFolder: URL? {
+        if let agentLibrary { return VideoAgent.conversations(in: agentLibrary) }
+        return entry.flatMap { try? VideoDigestFolder(url: $0.folder) }?.conversations
+    }
+
+    func loadEarlier() {
+        earlier = conversationsFolder.map(VideoConversationRecord.all(in:)) ?? []
+    }
+
+    private func prepare() {
+        reading = nil
+        loadEarlier()
         guard let environment = try? MeetingAssistantSettings.environment() else { return }
         loading = true
         if !isTalking {
@@ -68,8 +107,9 @@ final class VideoTalkModel: ObservableObject {
     }
 
     func start() {
-        guard let entry, !isTalking else { return }
+        guard entry != nil || agentLibrary != nil, !isTalking else { return }
         problem = nil
+        reading = nil
         do {
             var settings = try VideoConversationSettings.load(try MeetingAssistantSettings.environment(), provider: provider)
             settings.search = try WebSearchSettings(results: results, contents: contents, characters: characters)
@@ -77,7 +117,17 @@ final class VideoTalkModel: ObservableObject {
             audio.onLevel = { [weak self] level in
                 Task { @MainActor in self?.level = level }
             }
-            let conversation = try VideoConversation(folder: VideoDigestFolder(url: entry.folder), settings: settings, audio: audio)
+            let conversation: VideoConversation
+            if let agentLibrary {
+                guard let transcribe else {
+                    throw VideoDigestError.configuration("The agent cannot transcribe videos here.")
+                }
+                conversation = VideoAgent.conversation(library: agentLibrary, settings: settings, audio: audio, changed: changed, transcribe: transcribe)
+            } else if let entry {
+                conversation = try VideoConversation(folder: VideoDigestFolder(url: entry.folder), settings: settings, audio: audio)
+            } else {
+                return
+            }
             conversation.onEvent = { [weak self] line in self?.onEvent("diagnostic.info: [untype] \(line)") }
             conversation.dictating = dictating
             conversation.onDemand = onDemand
@@ -96,6 +146,7 @@ final class VideoTalkModel: ObservableObject {
     func end() {
         conversation?.end()
         level = 0
+        loadEarlier()
     }
 
     /// The search's numbers as typed, in force from the next search.
@@ -115,7 +166,7 @@ struct VideoConversationView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(model.entry?.title ?? "").font(.headline).lineLimit(2)
+            Text(model.title).font(.headline).lineLimit(2)
             HStack(spacing: 12) {
                 Picker("Model", selection: $model.provider) {
                     if model.provider == nil {
@@ -155,13 +206,31 @@ struct VideoConversationView: View {
                 }
             }
             .font(.callout)
-            if let conversation = model.conversation {
+            if let reading = model.reading {
+                HStack {
+                    Text("Conversation of \(reading.record.started.formatted(date: .abbreviated, time: .shortened)) · \(reading.record.provider.title)").font(.callout).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([reading.file]) }
+                    Button("Close") { model.reading = nil }
+                }
+                VideoConversationTurnList(turns: reading.record.turns, modelName: reading.record.provider.title)
+            } else if let conversation = model.conversation {
                 VideoConversationTurns(conversation: conversation, level: model.level, removesEcho: model.removesEcho)
             } else {
-                Text("The model gets this video's whole transcript and a web search. Speak when it says “Listening”; you can talk over it to interrupt. Each minute is charged by the model's provider.")
+                Text(model.agentLibrary != nil
+                     ? "Ask for the new videos of the channels you follow and of your topics, have one transcribed and talk about it, or ask to follow or mute a channel. Speak when it says “Listening”; you can talk over it to interrupt. Each minute is charged by the model's provider."
+                     : "The model gets this video's whole transcript and a web search. Speak when it says “Listening”; you can talk over it to interrupt. Each minute is charged by the model's provider.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                 Spacer()
+            }
+            if !model.isTalking, model.reading == nil, !model.earlier.isEmpty {
+                Menu("Earlier conversations (\(model.earlier.count))") {
+                    ForEach(model.earlier) { saved in
+                        Button("\(saved.record.started.formatted(date: .abbreviated, time: .shortened)) · \(saved.record.turns.count) turns") { model.reading = saved }
+                    }
+                }
+                .frame(maxWidth: 280)
             }
             if let problem = model.problem {
                 HStack(alignment: .top) {
@@ -241,30 +310,7 @@ private struct VideoConversationTurns: View {
             if let notice = conversation.notice {
                 Text(notice).font(.caption).foregroundStyle(.orange).textSelection(.enabled)
             }
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 8) {
-                        ForEach(conversation.turns.filter { !$0.text.isEmpty }) { turn in
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(label(turn.role)).font(.caption).foregroundStyle(.secondary)
-                                Text(turn.text)
-                                    .font(turn.role == .tool ? .caption : .body)
-                                    .foregroundStyle(turn.role == .tool ? .secondary : .primary)
-                                    .textSelection(.enabled)
-                            }
-                            .padding(8)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(turn.role == .user ? Color.accentColor.opacity(0.10) : Color.secondary.opacity(turn.role == .tool ? 0.04 : 0.08), in: RoundedRectangle(cornerRadius: 8))
-                            .id(turn.id)
-                        }
-                    }
-                }
-                .onChange(of: conversation.turns) {
-                    if let last = conversation.turns.last {
-                        proxy.scrollTo(last.id, anchor: .bottom)
-                    }
-                }
-            }
+            VideoConversationTurnList(turns: conversation.turns, modelName: conversation.settings.provider.title)
         }
     }
 
@@ -288,10 +334,44 @@ private struct VideoConversationTurns: View {
         }
     }
 
+}
+
+/// The turns of a conversation, in progress or saved.
+private struct VideoConversationTurnList: View {
+    let turns: [VideoConversationTurn]
+    let modelName: String
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    ForEach(turns.filter { !$0.text.isEmpty }) { turn in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(label(turn.role)).font(.caption).foregroundStyle(.secondary)
+                            Text(turn.text)
+                                .font(turn.role == .tool ? .caption : .body)
+                                .foregroundStyle(turn.role == .tool ? .secondary : .primary)
+                                .textSelection(.enabled)
+                        }
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(turn.role == .user ? Color.accentColor.opacity(0.10) : Color.secondary.opacity(turn.role == .tool ? 0.04 : 0.08), in: RoundedRectangle(cornerRadius: 8))
+                        .id(turn.id)
+                    }
+                }
+            }
+            .onChange(of: turns) {
+                if let last = turns.last {
+                    proxy.scrollTo(last.id, anchor: .bottom)
+                }
+            }
+        }
+    }
+
     private func label(_ role: VideoConversationTurn.Role) -> String {
         switch role {
         case .user: return "You"
-        case .model: return conversation.settings.provider.title
+        case .model: return modelName
         case .tool: return "Tool"
         }
     }
@@ -310,9 +390,20 @@ final class VideoConversationWindowController: NSObject, NSWindowDelegate {
     @MainActor
     func show(_ entry: VideoDigestEntry) {
         model.open(entry)
+        present("Talk about a video")
+    }
+
+    @MainActor
+    func showAgent(library: URL) {
+        model.openAgent(library: library)
+        present("Video agent")
+    }
+
+    @MainActor
+    private func present(_ title: String) {
         let window = self.window ?? makeWindow()
         self.window = window
-        window.title = "Talk about a video"
+        window.title = title
         window.showOnActiveDesktop()
     }
 

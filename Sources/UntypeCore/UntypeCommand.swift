@@ -58,6 +58,9 @@ public struct UntypeCommand {
         if argv.first == "video-talk" {
             return await videoTalk(Array(argv.dropFirst()))
         }
+        if argv.first == "video-agent" {
+            return await videoAgent(Array(argv.dropFirst()))
+        }
         #endif
         if argv.first == "ui" {
             do {
@@ -380,6 +383,120 @@ extension UntypeCommand {
             return fail(error)
         } catch {
             stderr.write("video-talk: \(error.localizedDescription)\n")
+            return ExitCode.unknown.rawValue
+        }
+    }
+
+    static let videoAgentUsage = """
+    usage: untype video-agent --llm-provider <provider> --llm-model <model> [--provider gemini|openai] [--library <folder>] [--audio-file <file>]…
+
+    The video agent by voice: new videos of the followed channels and of the topics, a chosen video made ready
+    and talked about, followed and muted channels, web search. Press Return to end.
+    Settings: those of untype video-talk and of untype video-digest (the library; the model of the digest's pipeline).
+    --library: another library folder than UNTYPE_VIDEO_LIBRARY (for trials).
+    --audio-file: recorded requests (PCM16 mono, 24 kHz) in place of the microphone, each sent when the one before is answered.
+
+    """
+
+    /// `untype video-agent …`: the video agent from the command line.
+    func videoAgent(_ argv: [String]) async -> Int32 {
+        var provider: LiveVoiceProvider?
+        var libraryPath: String?
+        var audioFiles: [String] = []
+        var llmArguments = ["--refine"]
+        var index = 0
+        func value() -> String? {
+            index += 1
+            return index < argv.count ? argv[index] : nil
+        }
+        while index < argv.count {
+            switch argv[index] {
+            case "--provider":
+                guard let given = value().flatMap(LiveVoiceProvider.init(rawValue:)) else {
+                    stderr.write(Self.videoAgentUsage)
+                    return ExitCode.configuration.rawValue
+                }
+                provider = given
+            case "--library": libraryPath = value()
+            case "--audio-file": if let file = value() { audioFiles.append(file) }
+            case "--llm-provider", "--llm-model":
+                let flag = argv[index]
+                if let given = value() { llmArguments += [flag, given] }
+            default:
+                stderr.write(Self.videoAgentUsage)
+                return ExitCode.configuration.rawValue
+            }
+            index += 1
+        }
+        guard llmArguments.contains("--llm-provider"), llmArguments.contains("--llm-model") else {
+            stderr.write(Self.videoAgentUsage)
+            return ExitCode.configuration.rawValue
+        }
+        do {
+            let environment = try MeetingAssistantSettings.environment()
+            let settings = try VideoConversationSettings.load(environment, provider: provider)
+            let digest = try VideoDigestMacSettings.load(environment)
+            let library = libraryPath.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) } ?? digest.library
+            try FileManager.default.createDirectory(at: library, withIntermediateDirectories: true)
+            let config = try ConfigResolver(requireProtocolOutputForHybrid: false).resolve(argv: llmArguments)
+            let pipeline = VideoDigestPipeline(
+                media: YtDlpMediaSource(settings: digest),
+                analyzer: VideoDigestAnalyzer(llm: config.llm),
+                transcriber: nil,
+                device: "mac",
+                onEvent: { line in FileHandle.standardError.write(Data("… \(line)\n".utf8)) }
+            )
+            let recordings = try audioFiles.map { try Data(contentsOf: URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath)) }
+            let fileAudio = recordings.isEmpty ? nil : LiveVoiceFileAudio()
+            let audio: LiveVoiceAudio = fileAudio ?? LiveVoiceMacAudio()
+            let conversation = await MainActor.run {
+                let conversation = VideoAgent.conversation(library: library, settings: settings, audio: audio) { url in
+                    try await pipeline.transcribe(VideoDigestRequest(url: url, language: nil, docx: false, output: .digest), library: library, progress: { _ in }).url
+                }
+                conversation.onEvent = { line in FileHandle.standardError.write(Data("… \(line)\n".utf8)) }
+                return conversation
+            }
+            await conversation.start()
+            if let fileAudio {
+                for recording in recordings {
+                    let sent = Date()
+                    fileAudio.say(recording)
+                    // Until the request is answered: nothing in progress for 4 s.
+                    for _ in 0..<360 {
+                        try await Task.sleep(nanoseconds: 500_000_000)
+                        let (quiet, ended) = await MainActor.run { (conversation.quietSince, conversation.state != .listening && conversation.state != .connecting) }
+                        if ended || (quiet.map { $0 > sent && Date().timeIntervalSince($0) > 4 } ?? false) { break }
+                    }
+                }
+            } else {
+                stderr.write("Listening after the connection is made. Press Return to end.\n")
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    DispatchQueue.global().async {
+                        _ = readLine()
+                        continuation.resume()
+                    }
+                }
+            }
+            let (turns, state, notice) = await MainActor.run { () -> ([VideoConversationTurn], VideoConversation.State, String?) in
+                let state = conversation.state
+                conversation.end()
+                return (conversation.turns, state, conversation.notice)
+            }
+            for turn in turns where !turn.text.isEmpty {
+                stdout.write("[\(turn.role.rawValue)] \(turn.text)\n")
+            }
+            if let notice {
+                stderr.write("video-agent: \(notice)\n")
+            }
+            if case .ended(let reason?) = state {
+                stderr.write("video-agent: \(reason)\n")
+                return ExitCode.unknown.rawValue
+            }
+            return ExitCode.success.rawValue
+        } catch let error as UntypeError {
+            return fail(error)
+        } catch {
+            stderr.write("video-agent: \(error.localizedDescription)\n")
             return ExitCode.unknown.rawValue
         }
     }

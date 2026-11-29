@@ -58,6 +58,13 @@ public struct LiveVoiceTool: Sendable, Equatable {
     }
 }
 
+/// The tools of a conversation: what the model may call, and the app's answer.
+public protocol LiveVoiceToolbox: AnyObject, Sendable {
+    var tools: [LiveVoiceTool] { get }
+    /// Runs a call; the answer is a JSON object (`{"error": …}` when it failed).
+    func run(name: String, arguments: String) async -> String
+}
+
 public struct LiveVoiceToolCall: Sendable, Equatable {
     public var id: String
     public var name: String

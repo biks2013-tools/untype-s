@@ -147,6 +147,49 @@ public struct VideoDigestPipeline: Sendable {
         return try await continueJob(&job, folder: folder, tracks: tracks, progress: progress)
     }
 
+    /// Only the transcript of a video, from its captions, for talking about
+    /// it at once (FR-91): returns as soon as the transcript is in the
+    /// folder (no audio, no analysis). The folder is left to be resumed for
+    /// its digest. A video already in the library is not made twice.
+    public func transcribe(_ request: VideoDigestRequest, library: URL, progress: @escaping @Sendable (String) -> Void) async throws -> VideoDigestFolder {
+        guard let id = YouTubeVideo.videoID(from: request.url) else {
+            throw VideoDigestError.notAVideo(request.url)
+        }
+        if let existing = Self.folder(of: id, in: library) {
+            if !Self.readSegments(existing).isEmpty {
+                return existing
+            }
+            var job = try Self.job(existing)
+            let fetched = try await YouTubeVideo.fetch(id)
+            job.video = fetched.0
+            return try await continueJob(&job, folder: existing, tracks: fetched.1, transcriptOnly: true, progress: progress)
+        }
+        progress("Reading the video's details")
+        let (video, tracks) = try await YouTubeVideo.fetch(id)
+        guard YouTubeVideo.bestTrack(tracks, original: video.spokenLanguage) != nil else {
+            // Nothing is created for a video that cannot be read this way.
+            throw VideoDigestError.noTranscript("This video has no captions to read. Its audio can be transcribed from the Videos list instead (on the Mac), which takes some minutes.")
+        }
+        let now = Date()
+        let folder = try VideoDigestFolder.create(in: library, title: video.title, start: now)
+        var job = VideoDigestJob(request: request, video: video, source: nil, stage: .started, error: nil, device: device, started: now, updated: now)
+        try save(job, folder)
+        onEvent("video transcript started: \(video.durationSeconds) s video, \(tracks.count) caption tracks")
+        return try await continueJob(&job, folder: folder, tracks: tracks, transcriptOnly: true, progress: progress)
+    }
+
+    /// The library folder of a YouTube video, when it has one.
+    public static func folder(of videoID: String, in library: URL) -> VideoDigestFolder? {
+        let folders = (try? FileManager.default.contentsOfDirectory(at: library, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+        for url in folders {
+            guard let folder = try? VideoDigestFolder(url: url), let job = try? job(folder) else { continue }
+            if (job.video?.id ?? YouTubeVideo.videoID(from: job.request.url)) == videoID {
+                return folder
+            }
+        }
+        return nil
+    }
+
     /// Continues a digest that stopped.
     public func resume(_ folder: VideoDigestFolder, progress: @escaping @Sendable (String) -> Void) async throws -> VideoDigestFolder {
         var job = try Self.job(folder)
@@ -193,7 +236,8 @@ public struct VideoDigestPipeline: Sendable {
     }
 
     /// `only`: make just this output (`add`), leaving the folder's other one as it is.
-    private func continueJob(_ job: inout VideoDigestJob, folder: VideoDigestFolder, tracks: [YouTubeCaptionTrack], only: VideoDigestOutput? = nil, progress: @escaping @Sendable (String) -> Void) async throws -> VideoDigestFolder {
+    /// `transcriptOnly`: stop once the transcript is written, read from captions alone (`transcribe`).
+    private func continueJob(_ job: inout VideoDigestJob, folder: VideoDigestFolder, tracks: [YouTubeCaptionTrack], only: VideoDigestOutput? = nil, transcriptOnly: Bool = false, progress: @escaping @Sendable (String) -> Void) async throws -> VideoDigestFolder {
         do {
             guard let video = job.video else {
                 throw VideoDigestError.source("The video's details are missing.")
@@ -201,7 +245,7 @@ public struct VideoDigestPipeline: Sendable {
             // 1. Transcript.
             var segments = Self.readSegments(folder)
             if segments.isEmpty {
-                let (made, source) = try await transcript(video, tracks: tracks, folder: folder, progress: progress)
+                let (made, source) = try await transcript(video, tracks: tracks, folder: folder, captionsOnly: transcriptOnly, progress: progress)
                 segments = made
                 job.source = source
                 try writeTranscript(segments, video: video, folder: folder, exact: source != .soniox || folder.exists(folder.audio), start: job.started)
@@ -212,6 +256,9 @@ public struct VideoDigestPipeline: Sendable {
                 // Made on the iPhone from captions: the Mac adds the audio, so studio opens it.
                 progress("Downloading the audio")
                 try? await media.downloadAudio(video, to: folder.audio)
+            }
+            if transcriptOnly {
+                return folder
             }
             let source = job.source ?? .captions
 
@@ -308,13 +355,14 @@ public struct VideoDigestPipeline: Sendable {
 
     // MARK: - Stages
 
-    private func transcript(_ video: VideoInfo, tracks: [YouTubeCaptionTrack], folder: VideoDigestFolder, progress: @escaping @Sendable (String) -> Void) async throws -> ([MeetingSegment], VideoTranscriptSource) {
+    /// `captionsOnly`: no audio is downloaded (it comes when the folder is resumed), and a video without captions is refused.
+    private func transcript(_ video: VideoInfo, tracks: [YouTubeCaptionTrack], folder: VideoDigestFolder, captionsOnly: Bool = false, progress: @escaping @Sendable (String) -> Void) async throws -> ([MeetingSegment], VideoTranscriptSource) {
         if let track = YouTubeVideo.bestTrack(tracks, original: video.spokenLanguage) {
             progress("Reading the captions")
             do {
                 let lines = try await YouTubeVideo.captions(track)
                 if !lines.isEmpty {
-                    if media.canDownloadAudio {
+                    if media.canDownloadAudio, !captionsOnly {
                         progress("Downloading the audio")
                         try? await media.downloadAudio(video, to: folder.audio)
                     }
@@ -323,6 +371,9 @@ public struct VideoDigestPipeline: Sendable {
             } catch VideoDigestError.captionsBlocked(let status) {
                 onEvent("video digest: captions refused (HTTP \(status)); transcribing the audio")
             }
+        }
+        guard !captionsOnly else {
+            throw VideoDigestError.noTranscript("This video's captions could not be read now. Its audio can be transcribed from the Videos list instead (on the Mac), which takes some minutes.")
         }
         guard media.canDownloadAudio else {
             throw VideoDigestError.noTranscript("This video has no usable captions, and its audio can be downloaded only on the Mac. Send it to the Mac instead.")

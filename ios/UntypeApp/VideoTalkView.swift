@@ -24,7 +24,18 @@ final class VideoTalkPhone: ObservableObject {
         return state == .connecting || state == .listening
     }
 
-    func start(_ entry: VideoDigestEntry, library: URL?, settings: AppSettings) {
+    /// The conversations kept for the video (or for the agent), newest first.
+    @Published private(set) var earlier: [VideoConversationRecord.Saved] = []
+
+    func loadEarlier(_ entry: VideoDigestEntry?, library: URL?) {
+        let access = library?.startAccessingSecurityScopedResource() ?? false
+        defer { if access { library?.stopAccessingSecurityScopedResource() } }
+        let folder = entry.map { (try? VideoDigestFolder(url: $0.folder))?.conversations } ?? library.map(VideoAgent.conversations(in:))
+        earlier = folder.map(VideoConversationRecord.all(in:)) ?? []
+    }
+
+    /// `entry` nil: the video agent (FR-91), which transcribes through `videos`.
+    func start(_ entry: VideoDigestEntry?, library: URL?, settings: AppSettings, videos: VideoDigestPhone) {
         guard !isTalking else { return }
         problem = nil
         // During a call iOS gives the microphone to the call alone.
@@ -41,7 +52,19 @@ final class VideoTalkPhone: ObservableObject {
             audio.onLevel = { [weak self] level in
                 Task { @MainActor in self?.level = level }
             }
-            let conversation = try VideoConversation(folder: VideoDigestFolder(url: entry.folder), settings: talk, audio: audio)
+            let conversation: VideoConversation
+            if let entry {
+                conversation = try VideoConversation(folder: VideoDigestFolder(url: entry.folder), settings: talk, audio: audio)
+            } else {
+                guard let library else {
+                    throw AppError("Choose the videos folder first.")
+                }
+                conversation = VideoAgent.conversation(library: library, settings: talk, audio: audio, changed: {
+                    Task { @MainActor in videos.refresh() }
+                }, transcribe: { url in
+                    try await videos.transcribe(url, settings: settings)
+                })
+            }
             conversation.onDemand = settings.talkOnDemand
             // Counts and times only (the core never logs what is said or searched).
             conversation.onEvent = { line in DictationEngine.log.info("\(line, privacy: .public)") }
@@ -92,9 +115,12 @@ final class VideoTalkPhone: ObservableObject {
 }
 
 struct VideoTalkView: View {
-    let entry: VideoDigestEntry
+    /// nil: the video agent.
+    let entry: VideoDigestEntry?
     let library: URL?
     @EnvironmentObject private var settings: AppSettings
+    @EnvironmentObject private var videos: VideoDigestPhone
+    @State private var reading: VideoConversationRecord.Saved?
     @EnvironmentObject private var meetings: MeetingSession
     @EnvironmentObject private var engine: DictationEngine
     @Environment(\.dismiss) private var dismiss
@@ -127,7 +153,8 @@ struct VideoTalkView: View {
                             if meetings.isActive || engine.isBusy {
                                 talk.problem = "Finish the dictation or the meeting first: they use the microphone."
                             } else {
-                                talk.start(entry, library: library, settings: settings)
+                                reading = nil
+                                talk.start(entry, library: library, settings: settings, videos: videos)
                             }
                         } label: {
                             Label("Talk", systemImage: "waveform.and.mic").frame(maxWidth: .infinity)
@@ -156,17 +183,34 @@ struct VideoTalkView: View {
                         .font(.footnote)
                         .foregroundStyle(.orange)
                 }
-                if let conversation = talk.conversation {
+                if let reading {
+                    HStack {
+                        Text("\(reading.record.started.formatted(date: .abbreviated, time: .shortened)) · \(reading.record.provider.title)").font(.footnote).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Close") { self.reading = nil }.font(.footnote)
+                    }
+                    TurnList(turns: reading.record.turns, modelName: reading.record.provider.title)
+                } else if let conversation = talk.conversation {
                     TalkTurns(conversation: conversation, level: talk.level)
                 } else {
-                    Text("The model gets this video's whole transcript and a web search. Speak when it says “Listening”; you can talk over it to interrupt. The conversation ends when you leave untype. Each minute is charged by the model's provider.")
+                    Text(entry == nil
+                         ? "Ask for the new videos of the channels you follow and of your topics, have one transcribed and talk about it, or ask to follow or mute a channel. Speak when it says “Listening”. The conversation ends when you leave untype. Each minute is charged by the model's provider."
+                         : "The model gets this video's whole transcript and a web search. Speak when it says “Listening”; you can talk over it to interrupt. The conversation ends when you leave untype. Each minute is charged by the model's provider.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                     Spacer()
                 }
+                if !talk.isTalking, reading == nil, !talk.earlier.isEmpty {
+                    Menu("Earlier conversations (\(talk.earlier.count))") {
+                        ForEach(talk.earlier) { saved in
+                            Button("\(saved.record.started.formatted(date: .abbreviated, time: .shortened)) · \(saved.record.turns.count) turns") { reading = saved }
+                        }
+                    }
+                    .font(.footnote)
+                }
             }
             .padding()
-            .navigationTitle(entry.title)
+            .navigationTitle(entry?.title ?? "Video agent")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -176,6 +220,10 @@ struct VideoTalkView: View {
         }
         // No open microphone to a paid service once the sheet or the app is left.
         .onDisappear { talk.end() }
+        .onAppear { talk.loadEarlier(entry, library: library) }
+        .onChange(of: talk.isTalking) { _, talking in
+            if !talking { talk.loadEarlier(entry, library: library) }
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background {
                 talk.end()
@@ -242,30 +290,7 @@ private struct TalkTurns: View {
             if let notice = conversation.notice {
                 Text(notice).font(.caption).foregroundStyle(.orange)
             }
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 8) {
-                        ForEach(conversation.turns.filter { !$0.text.isEmpty }) { turn in
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(label(turn.role)).font(.caption).foregroundStyle(.secondary)
-                                Text(turn.text)
-                                    .font(turn.role == .tool ? .caption : .body)
-                                    .foregroundStyle(turn.role == .tool ? .secondary : .primary)
-                                    .textSelection(.enabled)
-                            }
-                            .padding(8)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(turn.role == .user ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(turn.role == .tool ? 0.05 : 0.10), in: RoundedRectangle(cornerRadius: 8))
-                            .id(turn.id)
-                        }
-                    }
-                }
-                .onChange(of: conversation.turns) {
-                    if let last = conversation.turns.last {
-                        proxy.scrollTo(last.id, anchor: .bottom)
-                    }
-                }
-            }
+            TurnList(turns: conversation.turns, modelName: conversation.settings.provider.title)
         }
     }
 
@@ -289,10 +314,44 @@ private struct TalkTurns: View {
         }
     }
 
+}
+
+/// The turns of a conversation, in progress or saved.
+private struct TurnList: View {
+    let turns: [VideoConversationTurn]
+    let modelName: String
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    ForEach(turns.filter { !$0.text.isEmpty }) { turn in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(label(turn.role)).font(.caption).foregroundStyle(.secondary)
+                            Text(turn.text)
+                                .font(turn.role == .tool ? .caption : .body)
+                                .foregroundStyle(turn.role == .tool ? .secondary : .primary)
+                                .textSelection(.enabled)
+                        }
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(turn.role == .user ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(turn.role == .tool ? 0.05 : 0.10), in: RoundedRectangle(cornerRadius: 8))
+                        .id(turn.id)
+                    }
+                }
+            }
+            .onChange(of: turns) {
+                if let last = turns.last {
+                    proxy.scrollTo(last.id, anchor: .bottom)
+                }
+            }
+        }
+    }
+
     private func label(_ role: VideoConversationTurn.Role) -> String {
         switch role {
         case .user: return "You"
-        case .model: return conversation.settings.provider.title
+        case .model: return modelName
         case .tool: return "Tool"
         }
     }
