@@ -99,13 +99,27 @@ public struct VideoDigestRequest: Codable, Sendable, Equatable {
     /// The digest's language as a name the model understands ("Greek",
     /// "English"); nil: the language spoken in the video.
     public var language: String?
-    /// Also a Word document.
+    /// Also a Word document (of each output made).
     public var docx: Bool
+    /// The digest, the full transcript or both (FR-88).
+    public var output: VideoDigestOutput
 
-    public init(url: String, language: String?, docx: Bool) {
+    public init(url: String, language: String?, docx: Bool, output: VideoDigestOutput) {
         self.url = url
         self.language = language
         self.docx = docx
+        self.output = output
+    }
+
+    private enum CodingKeys: String, CodingKey { case url, language, docx, output }
+
+    /// Requests written before FR-88 have no `output`: they asked for the digest.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        url = try container.decode(String.self, forKey: .url)
+        language = try container.decodeIfPresent(String.self, forKey: .language)
+        docx = try container.decode(Bool.self, forKey: .docx)
+        output = try container.decodeIfPresent(VideoDigestOutput.self, forKey: .output) ?? .digest
     }
 }
 

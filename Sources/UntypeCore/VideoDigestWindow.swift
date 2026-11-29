@@ -13,6 +13,8 @@ public final class VideoDigestModel: ObservableObject {
     /// "" = the language spoken in the video.
     @Published public var language = ""
     @Published public var docx = false
+    /// What a request makes (FR-88).
+    @Published public var output: VideoDigestOutput = .digest
     @Published public private(set) var running: String?
     @Published public private(set) var progress = ""
     @Published public private(set) var waiting = 0
@@ -23,7 +25,8 @@ public final class VideoDigestModel: ObservableObject {
     public var llmConfig: (() throws -> LLMConfig)?
     public var onEvent: (String) -> Void = { _ in }
 
-    private var queue: [(VideoDigestRequest, inbox: (VideoDigestInboxRequest, URL)?, resume: URL?)] = []
+    /// `adding`: an output to add to the folder being resumed (`request.docx`: with a Word document).
+    private var queue: [(VideoDigestRequest, inbox: (VideoDigestInboxRequest, URL)?, resume: URL?, adding: VideoDigestOutput?)] = []
     private var timer: Timer?
 
     public init() {}
@@ -49,7 +52,7 @@ public final class VideoDigestModel: ObservableObject {
         for file in VideoDigestInbox.waiting(settings.library) {
             guard let claimed = VideoDigestInbox.claim(file) else { continue }
             onEvent("diagnostic.info: [untype] video digest: a request from the \(claimed.0.from) was picked up")
-            enqueue(VideoDigestRequest(url: claimed.0.url, language: claimed.0.language, docx: claimed.0.docx), inbox: claimed, resume: nil)
+            enqueue(claimed.0.request, inbox: claimed, resume: nil)
         }
     }
 
@@ -63,7 +66,7 @@ public final class VideoDigestModel: ObservableObject {
             return
         }
         problem = nil
-        enqueue(VideoDigestRequest(url: address.trimmingCharacters(in: .whitespacesAndNewlines), language: language.isEmpty ? nil : language, docx: docx), inbox: nil, resume: nil)
+        enqueue(VideoDigestRequest(url: address.trimmingCharacters(in: .whitespacesAndNewlines), language: language.isEmpty ? nil : language, docx: docx, output: output), inbox: nil, resume: nil)
         address = ""
     }
 
@@ -72,8 +75,15 @@ public final class VideoDigestModel: ObservableObject {
         enqueue(job.request, inbox: nil, resume: entry.folder)
     }
 
-    private func enqueue(_ request: VideoDigestRequest, inbox: (VideoDigestInboxRequest, URL)?, resume: URL?) {
-        queue.append((request, inbox, resume))
+    /// Makes the full transcript of a digested video, or the digest of a transcribed one.
+    public func add(_ output: VideoDigestOutput, to entry: VideoDigestEntry) {
+        guard var request = try? VideoDigestPipeline.job(VideoDigestFolder(url: entry.folder)).request else { return }
+        request.docx = docx
+        enqueue(request, inbox: nil, resume: entry.folder, adding: output)
+    }
+
+    private func enqueue(_ request: VideoDigestRequest, inbox: (VideoDigestInboxRequest, URL)?, resume: URL?, adding: VideoDigestOutput? = nil) {
+        queue.append((request, inbox, resume, adding))
         waiting = queue.count
         if running == nil {
             Task { await runNext() }
@@ -86,7 +96,7 @@ public final class VideoDigestModel: ObservableObject {
             waiting = 0
             return
         }
-        let (request, inbox, resume) = queue.removeFirst()
+        let (request, inbox, resume, adding) = queue.removeFirst()
         waiting = queue.count
         running = request.url
         progress = "Starting"
@@ -111,14 +121,19 @@ public final class VideoDigestModel: ObservableObject {
             }
             try FileManager.default.createDirectory(at: settings.library, withIntermediateDirectories: true)
             let folder: VideoDigestFolder
-            if let resume {
+            if let resume, let adding {
+                folder = try await pipeline.add(adding, to: VideoDigestFolder(url: resume), docx: request.docx, progress: report)
+            } else if let resume {
                 folder = try await pipeline.resume(VideoDigestFolder(url: resume), progress: report)
             } else {
                 folder = try await pipeline.run(request, library: settings.library, progress: report)
             }
             made = folder.url
             if inbox == nil {
-                NSWorkspace.shared.open(folder.html)
+                let page = adding == .transcript ? folder.transcriptHTML : (adding == .digest ? folder.html : folder.page)
+                if let page, FileManager.default.fileExists(atPath: page.path) {
+                    NSWorkspace.shared.open(page)
+                }
             }
         } catch {
             failure = error.localizedDescription
@@ -152,6 +167,15 @@ struct VideoDigestView: View {
                 }
             }
             HStack(spacing: 16) {
+                Picker("Make", selection: $model.output) {
+                    ForEach(VideoDigestOutput.allCases, id: \.self) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 360)
+                .help("Digest: what the video says and how. Full transcript: every word said, punctuated and in sections with notes.")
+                Spacer()
+            }
+            HStack(spacing: 16) {
                 Picker("Language", selection: $model.language) {
                     Text("As spoken in the video").tag("")
                     ForEach(VideoDigestModel.languages, id: \.self) { Text($0).tag($0) }
@@ -159,7 +183,7 @@ struct VideoDigestView: View {
                 .frame(maxWidth: 280)
                 Toggle("Also a Word document", isOn: $model.docx)
                 Spacer()
-                Button("Digest") { model.startFromWindow() }
+                Button(model.output == .transcript ? "Transcribe" : "Digest") { model.startFromWindow() }
                     .keyboardShortcut(.defaultAction)
                     .disabled(!model.canStart)
             }
@@ -183,7 +207,7 @@ struct VideoDigestView: View {
                 .background(.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
             }
             Divider()
-            Text("Digests").font(.headline)
+            Text("Videos").font(.headline)
             List(model.entries) { entry in
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
@@ -192,10 +216,22 @@ struct VideoDigestView: View {
                     }
                     Spacer()
                     if let html = entry.html {
-                        Button("Open") { NSWorkspace.shared.open(html) }
+                        Button(entry.transcriptHTML == nil ? "Open" : "Digest") { NSWorkspace.shared.open(html) }
+                    }
+                    if let transcript = entry.transcriptHTML {
+                        Button(entry.html == nil ? "Open" : "Transcript") { NSWorkspace.shared.open(transcript) }
+                            .help("The full transcript")
                     }
                     if entry.stage != .done, model.running == nil {
                         Button("Resume") { model.resume(entry) }
+                    } else if entry.stage == .done, model.running == nil {
+                        if entry.transcriptHTML == nil {
+                            Button("+ Transcript") { model.add(.transcript, to: entry) }
+                                .help("Make the full transcript of this video")
+                        } else if entry.html == nil {
+                            Button("+ Digest") { model.add(.digest, to: entry) }
+                                .help("Make the digest of this video")
+                        }
                     }
                     Button {
                         NSWorkspace.shared.activateFileViewerSelecting([entry.folder])

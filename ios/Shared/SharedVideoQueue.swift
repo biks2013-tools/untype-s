@@ -18,6 +18,9 @@ enum SharedVideoQueue {
         var url: String
         var language: String?
         var docx: Bool
+        /// The digest, the full transcript or both (FR-88); nil in requests
+        /// queued before it, which asked for the digest.
+        var output: VideoDigestOutput?
         var place: Place
         var queuedAt = Date()
     }
@@ -62,13 +65,13 @@ enum SharedVideoQueue {
     }
 
     /// Writes a request for the Mac into the library's `Requests` folder.
-    static func sendToMac(url: String, language: String?, docx: Bool) throws {
+    static func sendToMac(url: String, language: String?, docx: Bool, output: VideoDigestOutput) throws {
         guard let library = library() else {
             throw QueueError("Choose the videos folder in untype first (Videos tab).")
         }
         let access = library.startAccessingSecurityScopedResource()
         defer { if access { library.stopAccessingSecurityScopedResource() } }
-        try VideoDigestInbox.send(VideoDigestInboxRequest(url: url, language: language, docx: docx, from: "iphone"), library: library)
+        try VideoDigestInbox.send(VideoDigestInboxRequest(url: url, language: language, docx: docx, output: output, from: "iphone"), library: library)
     }
 }
 

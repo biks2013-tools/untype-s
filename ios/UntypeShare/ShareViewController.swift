@@ -49,6 +49,7 @@ final class ShareState: ObservableObject {
     @Published var videoID: String?
     @Published var language = ""
     @Published var docx = false
+    @Published var output = VideoDigestOutput(rawValue: SharedVideoQueue.defaults?.string(forKey: "videos.output") ?? "") ?? .digest
     @Published var place = SharedVideoQueue.defaults?.string(forKey: "videos.place") ?? "phone"
     @Published var message: String?
     @Published var sent = false
@@ -71,6 +72,9 @@ private struct ShareView: View {
                             Text("As spoken in the video").tag("")
                             ForEach(["English", "Greek", "French", "German", "Spanish", "Italian"], id: \.self) { Text($0).tag($0) }
                         }
+                        Picker("Make", selection: $state.output) {
+                            ForEach(VideoDigestOutput.allCases, id: \.self) { Text($0.title).tag($0) }
+                        }
                         Toggle("Also a Word document", isOn: $state.docx)
                         Picker("Make it on", selection: $state.place) {
                             Text("This iPhone").tag("phone")
@@ -79,7 +83,7 @@ private struct ShareView: View {
                         .pickerStyle(.segmented)
                     } footer: {
                         Text(state.place == "phone"
-                             ? "Open untype: the digest starts there, from the video's captions (no screenshots)."
+                             ? "Open untype: it starts there, from the video's captions (no screenshots)."
                              : "untype on your Mac makes it, with screenshots; it appears in untype → Videos.")
                     }
                 }
@@ -106,19 +110,20 @@ private struct ShareView: View {
         let url = YouTubeVideo.watchURL(id)
         let language = state.language.isEmpty ? nil : state.language
         SharedVideoQueue.defaults?.set(state.place, forKey: "videos.place")
+        SharedVideoQueue.defaults?.set(state.output.rawValue, forKey: "videos.output")
         do {
             if state.place == "mac" {
                 do {
-                    try SharedVideoQueue.sendToMac(url: url, language: language, docx: state.docx)
+                    try SharedVideoQueue.sendToMac(url: url, language: language, docx: state.docx, output: state.output)
                     state.message = "Sent to your Mac."
                 } catch {
                     // The folder could not be reached from here: the app sends it when opened.
-                    try SharedVideoQueue.add(.init(url: url, language: language, docx: state.docx, place: .mac))
+                    try SharedVideoQueue.add(.init(url: url, language: language, docx: state.docx, output: state.output, place: .mac))
                     state.message = "untype sends it to your Mac when you open it (\(error.localizedDescription))."
                 }
             } else {
-                try SharedVideoQueue.add(.init(url: url, language: language, docx: state.docx, place: .phone))
-                state.message = "Queued. Open untype: the digest starts in Videos."
+                try SharedVideoQueue.add(.init(url: url, language: language, docx: state.docx, output: state.output, place: .phone))
+                state.message = "Queued. Open untype: it starts in Videos."
             }
             state.sent = true
             Task {

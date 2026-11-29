@@ -11,6 +11,8 @@ public struct VideoDigestInboxRequest: Codable, Sendable, Equatable {
     /// nil: the language spoken in the video.
     public var language: String?
     public var docx: Bool
+    /// The digest, the full transcript or both (FR-88).
+    public var output: VideoDigestOutput
     public var requestedAt: Date
     /// "iphone", for the log.
     public var from: String
@@ -18,13 +20,35 @@ public struct VideoDigestInboxRequest: Codable, Sendable, Equatable {
     public var folder: String?
     public var error: String?
 
-    public init(id: String = UUID().uuidString, url: String, language: String?, docx: Bool, requestedAt: Date = Date(), from: String) {
+    public init(id: String = UUID().uuidString, url: String, language: String?, docx: Bool, output: VideoDigestOutput, requestedAt: Date = Date(), from: String) {
         self.id = id
         self.url = url
         self.language = language
         self.docx = docx
+        self.output = output
         self.requestedAt = requestedAt
         self.from = from
+    }
+
+    private enum CodingKeys: String, CodingKey { case id, url, language, docx, output, requestedAt, from, folder, error }
+
+    /// Requests written before FR-88 have no `output`: they asked for the digest.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        url = try container.decode(String.self, forKey: .url)
+        language = try container.decodeIfPresent(String.self, forKey: .language)
+        docx = try container.decode(Bool.self, forKey: .docx)
+        output = try container.decodeIfPresent(VideoDigestOutput.self, forKey: .output) ?? .digest
+        requestedAt = try container.decode(Date.self, forKey: .requestedAt)
+        from = try container.decode(String.self, forKey: .from)
+        folder = try container.decodeIfPresent(String.self, forKey: .folder)
+        error = try container.decodeIfPresent(String.self, forKey: .error)
+    }
+
+    /// The request the pipeline runs.
+    public var request: VideoDigestRequest {
+        VideoDigestRequest(url: url, language: language, docx: docx, output: output)
     }
 }
 
@@ -99,8 +123,16 @@ public struct VideoDigestEntry: Identifiable, Equatable {
     public let stage: VideoDigestJob.Stage
     public let error: String?
     public let updated: Date
+    /// The digest's page, when it was made.
     public let html: URL?
+    /// The full transcript's page, when it was made (FR-88).
+    public let transcriptHTML: URL?
+    /// What was asked.
+    public let output: VideoDigestOutput
     public var id: String { folder.path }
+
+    /// The page to open first: the digest's, else the full transcript's.
+    public var page: URL? { html ?? transcriptHTML }
 
     public static func all(in library: URL) -> [VideoDigestEntry] {
         let folders = (try? FileManager.default.contentsOfDirectory(at: library, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])) ?? []
@@ -122,7 +154,9 @@ public struct VideoDigestEntry: Identifiable, Equatable {
                 stage: job.stage,
                 error: job.error,
                 updated: job.updated,
-                html: FileManager.default.fileExists(atPath: folder.html.path) ? folder.html : nil
+                html: FileManager.default.fileExists(atPath: folder.html.path) ? folder.html : nil,
+                transcriptHTML: FileManager.default.fileExists(atPath: folder.transcriptHTML.path) ? folder.transcriptHTML : nil,
+                output: job.request.output
             )
         }
         .sorted { $0.updated > $1.updated }

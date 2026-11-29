@@ -46,7 +46,7 @@ public struct VideoDigestAnalyzer: Sendable {
         return try Self.validated(Self.parse(answer), video: video, transcript: transcript)
     }
 
-    private func call(system: String, user: String) async throws -> String {
+    func call(system: String, user: String) async throws -> String {
         let config = LLMConfig(
             enabled: true,
             provider: llm.provider,

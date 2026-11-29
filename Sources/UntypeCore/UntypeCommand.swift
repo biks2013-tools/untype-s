@@ -186,14 +186,16 @@ public struct UntypeCommand {
 #if os(macOS)
 extension UntypeCommand {
     static let videoDigestUsage = """
-    usage: untype video-digest <YouTube address> --llm-provider <provider> --llm-model <model> [--language <name>] [--docx]
-           untype video-digest --resume <folder> --llm-provider <provider> --llm-model <model>
+    usage: untype video-digest <YouTube address> --llm-provider <provider> --llm-model <model> [--output digest|transcript|both] [--language <name>] [--docx]
+           untype video-digest --resume <folder> [--add digest|transcript] --llm-provider <provider> --llm-model <model>
 
     Digests a video (plan-080): key points, how it is said, sections, quotes, the moments worth
     showing with screenshots, as <folder>/<stem>.digest.html (and .docx with --docx). The folder
     goes in UNTYPE_VIDEO_LIBRARY; yt-dlp, ffmpeg and deno come from UNTYPE_YTDLP_PATH,
     UNTYPE_FFMPEG_PATH and UNTYPE_DENO_PATH; SONIOX_API_KEY transcribes videos without captions.
-    --language: the digest's language (default: the language spoken in the video).
+    --output: the digest (default), the full transcript (every word, punctuated, in sections with notes) or both.
+    --add: with --resume, also make the other output of a finished folder.
+    --language: the digest's language, and that of the full transcript's titles and notes (default: the language spoken in the video).
     --captions-only: as the iPhone does it (captions only: no audio, no screenshots).
 
     """
@@ -205,6 +207,8 @@ extension UntypeCommand {
         var language: String?
         var docx = false
         var captionsOnly = false
+        var output = VideoDigestOutput.digest
+        var adding: VideoDigestOutput?
         var llmArguments = ["--refine"]
         var index = 0
         func value() -> String? {
@@ -216,6 +220,13 @@ extension UntypeCommand {
             case "--language": language = value()
             case "--docx": docx = true
             case "--captions-only": captionsOnly = true
+            case "--output", "--add":
+                let flag = argv[index]
+                guard let given = value().flatMap(VideoDigestOutput.init(rawValue:)) else {
+                    stderr.write(Self.videoDigestUsage)
+                    return ExitCode.configuration.rawValue
+                }
+                if flag == "--output" { output = given } else { adding = given }
             case "--resume": resume = value()
             case "--llm-provider", "--llm-model":
                 let flag = argv[index]
@@ -246,13 +257,17 @@ extension UntypeCommand {
             )
             let progress: @Sendable (String) -> Void = { line in FileHandle.standardError.write(Data("… \(line)\n".utf8)) }
             let folder: VideoDigestFolder
-            if let resume {
+            if let resume, let adding {
+                folder = try await pipeline.add(adding, to: VideoDigestFolder(url: URL(fileURLWithPath: (resume as NSString).expandingTildeInPath)), docx: docx, progress: progress)
+            } else if let resume {
                 folder = try await pipeline.resume(VideoDigestFolder(url: URL(fileURLWithPath: (resume as NSString).expandingTildeInPath)), progress: progress)
             } else {
                 try FileManager.default.createDirectory(at: settings.library, withIntermediateDirectories: true)
-                folder = try await pipeline.run(VideoDigestRequest(url: url!, language: language, docx: docx), library: settings.library, progress: progress)
+                folder = try await pipeline.run(VideoDigestRequest(url: url!, language: language, docx: docx, output: output), library: settings.library, progress: progress)
             }
-            stdout.write("\(folder.html.path)\n")
+            for page in [folder.html, folder.transcriptHTML] where FileManager.default.fileExists(atPath: page.path) {
+                stdout.write("\(page.path)\n")
+            }
             return ExitCode.success.rawValue
         } catch let error as UntypeError {
             return fail(error)

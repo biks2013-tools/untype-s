@@ -41,6 +41,9 @@ public struct CaptionsOnlyMediaSource: VideoMediaSource {
 ///       <stem>.studio.json                audioStart, exact timing
 ///       <stem>.digest.json                the model's digest
 ///       <stem>.digest.html / .digest.docx
+///       <stem>.full-transcript.json        the full transcript (FR-88)
+///       <stem>.full-transcript.parts/       its checked parts, while it is made
+///       <stem>.full-transcript.html / .full-transcript.docx
 ///       screenshots/thumbnail.jpg, screenshots/01-12-05.jpg, …
 public struct VideoDigestFolder: Sendable {
     public let url: URL
@@ -79,6 +82,15 @@ public struct VideoDigestFolder: Sendable {
     public var digest: URL { file(".digest.json") }
     public var html: URL { file(".digest.html") }
     public var docx: URL { file(".digest.docx") }
+    public var fullTranscript: URL { file(".full-transcript.json") }
+    public var fullTranscriptParts: URL { file(".full-transcript.parts") }
+    public var transcriptHTML: URL { file(".full-transcript.html") }
+    public var transcriptDOCX: URL { file(".full-transcript.docx") }
+
+    /// The page to open: the digest's when there is one, else the full transcript's.
+    public var page: URL? {
+        exists(html) ? html : (exists(transcriptHTML) ? transcriptHTML : nil)
+    }
     public var screenshots: URL { url.appendingPathComponent("screenshots", isDirectory: true) }
 
     func exists(_ file: URL) -> Bool { FileManager.default.fileExists(atPath: file.path) }
@@ -152,6 +164,26 @@ public struct VideoDigestPipeline: Sendable {
         return try await continueJob(&job, folder: folder, tracks: tracks, progress: progress)
     }
 
+    /// Adds an output to a folder (the full transcript of a digested video, or
+    /// the digest of a transcribed one) and makes what is missing.
+    /// Only that output is made: what the folder already has is not touched.
+    /// `docx`: also a Word document of it.
+    public func add(_ output: VideoDigestOutput, to folder: VideoDigestFolder, docx: Bool, progress: @escaping @Sendable (String) -> Void) async throws -> VideoDigestFolder {
+        var job = try Self.job(folder)
+        guard job.stage == .done, job.video != nil else {
+            throw VideoDigestError.output("This video is not finished yet: resume it first.")
+        }
+        // Made elsewhere: its transcript may still be in iCloud only.
+        if Self.readSegments(folder).isEmpty {
+            try? FileManager.default.startDownloadingUbiquitousItem(at: folder.segments)
+            throw VideoDigestError.output("The video's transcript is not on this device yet (iCloud is downloading it). Try again in a moment.")
+        }
+        job.request.output = job.request.output.adding(output)
+        job.request.docx = job.request.docx || docx
+        try save(job, folder)
+        return try await continueJob(&job, folder: folder, tracks: [], only: output, progress: progress)
+    }
+
     public static func job(_ folder: VideoDigestFolder) throws -> VideoDigestJob {
         do {
             return try decoder.decode(VideoDigestJob.self, from: Data(contentsOf: folder.job))
@@ -160,7 +192,8 @@ public struct VideoDigestPipeline: Sendable {
         }
     }
 
-    private func continueJob(_ job: inout VideoDigestJob, folder: VideoDigestFolder, tracks: [YouTubeCaptionTrack], progress: @escaping @Sendable (String) -> Void) async throws -> VideoDigestFolder {
+    /// `only`: make just this output (`add`), leaving the folder's other one as it is.
+    private func continueJob(_ job: inout VideoDigestJob, folder: VideoDigestFolder, tracks: [YouTubeCaptionTrack], only: VideoDigestOutput? = nil, progress: @escaping @Sendable (String) -> Void) async throws -> VideoDigestFolder {
         do {
             guard let video = job.video else {
                 throw VideoDigestError.source("The video's details are missing.")
@@ -182,63 +215,87 @@ public struct VideoDigestPipeline: Sendable {
             }
             let source = job.source ?? .captions
 
+            let output = only ?? job.request.output
+            let language = job.request.language
+                ?? VideoDigestAnalyzer.languageName(video.spokenLanguage ?? Self.spokenLanguage(segments))
+                ?? "the language spoken in the video"
+
             // 2. Analysis.
-            var analysis: VideoDigestAnalysis
-            if let saved = try? Self.decoder.decode(VideoDigestAnalysis.self, from: Data(contentsOf: folder.digest)) {
-                analysis = saved
-            } else {
-                let language = job.request.language
-                    ?? VideoDigestAnalyzer.languageName(video.spokenLanguage ?? Self.spokenLanguage(segments))
-                    ?? "the language spoken in the video"
-                analysis = try await analyzer.analyze(video: video, transcript: segments, source: source, language: language, progress: progress)
-                try Self.encoder.encode(analysis).write(to: folder.digest, options: .atomic)
-                job.stage = .analyzed
-                try save(job, folder)
-                onEvent("video digest: \(analysis.keyPoints.count) key points, \(analysis.sections.count) sections, \(analysis.moments.count) moments")
-            }
+            if output.includesDigest {
+                var analysis: VideoDigestAnalysis
+                if let saved = try? Self.decoder.decode(VideoDigestAnalysis.self, from: Data(contentsOf: folder.digest)) {
+                    analysis = saved
+                } else {
+                    analysis = try await analyzer.analyze(video: video, transcript: segments, source: source, language: language, progress: progress)
+                    try Self.encoder.encode(analysis).write(to: folder.digest, options: .atomic)
+                    job.stage = .analyzed
+                    try save(job, folder)
+                    onEvent("video digest: \(analysis.keyPoints.count) key points, \(analysis.sections.count) sections, \(analysis.moments.count) moments")
+                }
 
-            // 3. Screenshots.
-            var images: [String: Data] = [:]
-            if media.canTakeScreenshots {
-                for index in analysis.moments.indices {
-                    let moment = analysis.moments[index]
-                    let path = "screenshots/" + String(format: "%02d-%@.jpg", index + 1, VideoDigestTime.label(moment.time).replacingOccurrences(of: ":", with: "-"))
-                    let file = folder.url.appendingPathComponent(path)
-                    if !folder.exists(file) {
-                        progress("Screenshot \(index + 1) of \(analysis.moments.count)")
-                        do {
-                            let frames = try await media.frames(video, around: moment.time)
-                            let chosen = await choose(frames, for: moment)
-                            try chosen.write(to: file, options: .atomic)
-                        } catch {
-                            onEvent("video digest: screenshot \(index + 1) failed: \(error.localizedDescription)")
-                            continue
+                // 3. Screenshots.
+                var images: [String: Data] = [:]
+                if media.canTakeScreenshots {
+                    for index in analysis.moments.indices {
+                        let moment = analysis.moments[index]
+                        let path = "screenshots/" + String(format: "%02d-%@.jpg", index + 1, VideoDigestTime.label(moment.time).replacingOccurrences(of: ":", with: "-"))
+                        let file = folder.url.appendingPathComponent(path)
+                        if !folder.exists(file) {
+                            progress("Screenshot \(index + 1) of \(analysis.moments.count)")
+                            do {
+                                let frames = try await media.frames(video, around: moment.time)
+                                let chosen = await choose(frames, for: moment)
+                                try chosen.write(to: file, options: .atomic)
+                            } catch {
+                                onEvent("video digest: screenshot \(index + 1) failed: \(error.localizedDescription)")
+                                continue
+                            }
                         }
+                        analysis.moments[index].screenshot = path
                     }
-                    analysis.moments[index].screenshot = path
+                    try Self.encoder.encode(analysis).write(to: folder.digest, options: .atomic)
+                    job.stage = .screenshots
+                    try save(job, folder)
                 }
-                try Self.encoder.encode(analysis).write(to: folder.digest, options: .atomic)
-                job.stage = .screenshots
-                try save(job, folder)
-            }
-            for moment in analysis.moments {
-                if let path = moment.screenshot, let data = try? Data(contentsOf: folder.url.appendingPathComponent(path)) {
-                    images[path] = Self.forDocument(data) ?? data
+                for moment in analysis.moments {
+                    if let path = moment.screenshot, let data = try? Data(contentsOf: folder.url.appendingPathComponent(path)) {
+                        images[path] = Self.forDocument(data) ?? data
+                    }
+                }
+
+                // 4. The digest's documents.
+                progress("Writing the documents")
+                let thumbnail = try await thumbnail(video, folder: folder)
+                let document = VideoDigestDocument(video: video, analysis: analysis, source: source, images: images, thumbnail: thumbnail)
+                try Data(document.html().utf8).write(to: folder.html, options: .atomic)
+                if job.request.docx {
+                    try document.docx().write(to: folder.docx, options: .atomic)
                 }
             }
 
-            // 4. Documents.
-            progress("Writing the documents")
-            let thumbnail = try await thumbnail(video, folder: folder)
-            let document = VideoDigestDocument(video: video, analysis: analysis, source: source, images: images, thumbnail: thumbnail)
-            try Data(document.html().utf8).write(to: folder.html, options: .atomic)
-            if job.request.docx {
-                try document.docx().write(to: folder.docx, options: .atomic)
+            // 5. The full transcript (FR-88) and its documents.
+            if output.includesTranscript {
+                let full: VideoFullTranscript
+                if let saved = try? Self.decoder.decode(VideoFullTranscript.self, from: Data(contentsOf: folder.fullTranscript)) {
+                    full = saved
+                } else {
+                    full = try await fullTranscript(segments, language: language, folder: folder, progress: progress)
+                    try Self.encoder.encode(full).write(to: folder.fullTranscript, options: .atomic)
+                    try? FileManager.default.removeItem(at: folder.fullTranscriptParts)
+                    onEvent("video digest: full transcript of \(full.lineCount) lines, \(full.verbatimLines) kept as transcribed, \(full.sections.count) sections")
+                }
+                progress("Writing the full transcript")
+                let thumbnail = try await thumbnail(video, folder: folder)
+                let document = VideoTranscriptDocument(video: video, transcript: full, source: source, thumbnail: thumbnail)
+                try Data(document.html().utf8).write(to: folder.transcriptHTML, options: .atomic)
+                if job.request.docx {
+                    try document.docx().write(to: folder.transcriptDOCX, options: .atomic)
+                }
             }
             job.stage = .done
             job.error = nil
             try save(job, folder)
-            onEvent("video digest done: \(images.count) screenshots, docx \(job.request.docx)")
+            onEvent("video digest done: \(output.rawValue), docx \(job.request.docx)")
             return folder
         } catch {
             // The stage stays where it got to: `resume` goes on from there.
@@ -280,6 +337,21 @@ public struct VideoDigestPipeline: Sendable {
             throw VideoDigestError.noTranscript("No speech was found in the video's audio.")
         }
         return (segments, .soniox)
+    }
+
+    /// The full transcript, its checked parts kept in the folder as they come.
+    private func fullTranscript(_ segments: [MeetingSegment], language: String, folder: VideoDigestFolder, progress: @escaping @Sendable (String) -> Void) async throws -> VideoFullTranscript {
+        let parts = folder.fullTranscriptParts
+        try? FileManager.default.createDirectory(at: parts, withIntermediateDirectories: true)
+        let decoder = Self.decoder, encoder = Self.encoder
+        @Sendable func file(_ index: Int) -> URL { parts.appendingPathComponent(String(format: "%03d.json", index)) }
+        return try await analyzer.fullTranscript(
+            transcript: segments,
+            language: language,
+            saved: { index in try? decoder.decode(VideoTranscriptPart.self, from: Data(contentsOf: file(index))) },
+            save: { index, part in try encoder.encode(part).write(to: file(index), options: .atomic) },
+            progress: progress
+        )
     }
 
     /// The frame that shows the moment: chosen by the model from a numbered

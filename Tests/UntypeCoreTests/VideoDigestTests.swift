@@ -129,7 +129,7 @@ import Testing
 @Test func anInboxRequestIsClaimedOnceAndEndsInDoneOrFailed() throws {
     let library = FileManager.default.temporaryDirectory.appendingPathComponent("untype-inbox-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: library) }
-    let request = VideoDigestInboxRequest(url: "https://youtu.be/LCEmiRjPEtQ", language: nil, docx: true, from: "iphone")
+    let request = VideoDigestInboxRequest(url: "https://youtu.be/LCEmiRjPEtQ", language: nil, docx: true, output: .digest, from: "iphone")
     try VideoDigestInbox.send(request, library: library)
     let waiting = VideoDigestInbox.waiting(library)
     #expect(waiting.count == 1)

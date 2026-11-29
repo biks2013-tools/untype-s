@@ -41,6 +41,8 @@ final class VideoDigestPhone: ObservableObject {
     /// "" = the language spoken in the video.
     @Published var language = ""
     @Published var docx = false
+    /// What a request makes (FR-88).
+    @Published var output: VideoDigestOutput = .digest
     @Published private(set) var running: String?
     @Published private(set) var progress = ""
     @Published var problem: String?
@@ -108,13 +110,13 @@ final class VideoDigestPhone: ObservableObject {
             return
         }
         problem = nil
-        let request = VideoDigestRequest(url: YouTubeVideo.watchURL(id), language: language.isEmpty ? nil : language, docx: docx)
+        let request = VideoDigestRequest(url: YouTubeVideo.watchURL(id), language: language.isEmpty ? nil : language, docx: docx, output: output)
         address = ""
         switch place {
         case .mac:
             do {
                 try withLibrary { library in
-                    try VideoDigestInbox.send(VideoDigestInboxRequest(url: request.url, language: request.language, docx: request.docx, from: "iphone"), library: library)
+                    try VideoDigestInbox.send(VideoDigestInboxRequest(url: request.url, language: request.language, docx: request.docx, output: request.output, from: "iphone"), library: library)
                 }
                 refresh()
             } catch {
@@ -133,7 +135,7 @@ final class VideoDigestPhone: ObservableObject {
             switch pending.place {
             case .mac:
                 do {
-                    try SharedVideoQueue.sendToMac(url: pending.url, language: pending.language, docx: pending.docx)
+                    try SharedVideoQueue.sendToMac(url: pending.url, language: pending.language, docx: pending.docx, output: pending.output ?? .digest)
                     SharedVideoQueue.remove(pending)
                 } catch {
                     problem = "A shared video could not be sent to the Mac: \(error.localizedDescription)"
@@ -142,7 +144,7 @@ final class VideoDigestPhone: ObservableObject {
                 guard running == nil, !startedHere else { continue }
                 SharedVideoQueue.remove(pending)
                 startedHere = true
-                let request = VideoDigestRequest(url: pending.url, language: pending.language, docx: pending.docx)
+                let request = VideoDigestRequest(url: pending.url, language: pending.language, docx: pending.docx, output: pending.output ?? .digest)
                 Task { await runHere(request, settings: settings) }
             }
         }
@@ -154,8 +156,14 @@ final class VideoDigestPhone: ObservableObject {
         Task { await runHere(nil, resume: entry.folder, settings: settings) }
     }
 
+    /// Makes the full transcript of a digested video, or the digest of a
+    /// transcribed one, here (the transcript is already in the folder).
+    func add(_ output: VideoDigestOutput, to entry: VideoDigestEntry, settings: AppSettings) {
+        Task { await runHere(nil, resume: entry.folder, adding: output, settings: settings) }
+    }
+
     /// Here, from the captions; the app is kept awake and in front meanwhile.
-    private func runHere(_ request: VideoDigestRequest?, resume: URL? = nil, settings: AppSettings) async {
+    private func runHere(_ request: VideoDigestRequest?, resume: URL? = nil, adding: VideoDigestOutput? = nil, settings: AppSettings) async {
         guard let library else {
             problem = "Choose the videos folder first."
             return
@@ -194,7 +202,9 @@ final class VideoDigestPhone: ObservableObject {
             Task { @MainActor in self?.progress = line }
         }
         do {
-            if let resume {
+            if let resume, let adding {
+                _ = try await pipeline.add(adding, to: VideoDigestFolder(url: resume), docx: docx, progress: report)
+            } else if let resume {
                 _ = try await pipeline.resume(VideoDigestFolder(url: resume), progress: report)
             } else if let request {
                 _ = try await pipeline.run(request, library: library, progress: report)
@@ -228,6 +238,9 @@ struct VideosView: View {
                         Text("As spoken in the video").tag("")
                         ForEach(VideoDigestModelLanguages.all, id: \.self) { Text($0).tag($0) }
                     }
+                    Picker("Make", selection: $model.output) {
+                        ForEach(VideoDigestOutput.allCases, id: \.self) { Text($0.title).tag($0) }
+                    }
                     Toggle("Also a Word document", isOn: $model.docx)
                     Picker("Make it on", selection: $model.placeRaw) {
                         ForEach(VideoDigestPhone.Place.allCases) { Text($0.title).tag($0.rawValue) }
@@ -236,15 +249,15 @@ struct VideosView: View {
                     Button {
                         model.start(settings: settings)
                     } label: {
-                        Label(model.place == .phone ? "Digest" : "Send to my Mac", systemImage: model.place == .phone ? "sparkles" : "desktopcomputer")
+                        Label(model.place == .phone ? (model.output == .transcript ? "Transcribe" : "Digest") : "Send to my Mac", systemImage: model.place == .phone ? "sparkles" : "desktopcomputer")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(!model.canStart)
                 } footer: {
-                    Text(model.place == .phone
+                    Text((model.output == .digest ? "" : "The full transcript has every word said, punctuated and in sections with notes. ") + (model.place == .phone
                          ? "Made here from the video's captions, without screenshots; keep untype open until it is done. A video without captions needs the Mac."
-                         : "untype on your Mac makes it, with screenshots, while it runs; the digest appears below.")
+                         : "untype on your Mac makes it, with screenshots, while it runs; it appears below."))
                 }
 
                 if let running = model.running {
@@ -285,7 +298,7 @@ struct VideosView: View {
                     }
                     ForEach(model.entries) { entry in
                         Button {
-                            if entry.html != nil { showing = entry }
+                            if entry.page != nil { showing = entry }
                         } label: {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(entry.title).foregroundStyle(.primary).lineLimit(2)
@@ -295,11 +308,17 @@ struct VideosView: View {
                         .swipeActions {
                             if entry.stage != .done, model.running == nil {
                                 Button("Resume") { model.resume(entry, settings: settings) }.tint(.blue)
+                            } else if entry.stage == .done, model.running == nil {
+                                if entry.transcriptHTML == nil {
+                                    Button("+ Transcript") { model.add(.transcript, to: entry, settings: settings) }.tint(.indigo)
+                                } else if entry.html == nil {
+                                    Button("+ Digest") { model.add(.digest, to: entry, settings: settings) }.tint(.indigo)
+                                }
                             }
                         }
                     }
                 } header: {
-                    Text("Digests")
+                    Text("Videos")
                 } footer: {
                     if let name = model.libraryName {
                         Text("In the folder \(name) (iCloud Drive, shared with the Mac). ") + Text("Change").foregroundColor(.accentColor)
@@ -336,7 +355,8 @@ struct VideosView: View {
     private func entryStatus(_ entry: VideoDigestEntry) -> String {
         let date = entry.updated.formatted(date: .abbreviated, time: .shortened)
         if let error = entry.error { return "Stopped: \(error) · swipe to resume" }
-        return entry.stage == .done ? date : "\(entry.stage.rawValue) · \(date)"
+        let made = [entry.html.map { _ in "Digest" }, entry.transcriptHTML.map { _ in "Full transcript" }].compactMap { $0 }.joined(separator: " + ")
+        return entry.stage == .done ? (made.isEmpty ? date : "\(made) · \(date)") : "\(entry.stage.rawValue) · \(date)"
     }
 }
 
@@ -344,17 +364,30 @@ enum VideoDigestModelLanguages {
     static let all = ["English", "Greek", "French", "German", "Spanish", "Italian"]
 }
 
-/// The digest's HTML, with Share for the HTML and the Word file.
+/// The digest's or the full transcript's HTML, with Share for the HTML and
+/// the Word file.
 private struct DigestReader: View {
     let entry: VideoDigestEntry
     let library: URL?
     @Environment(\.dismiss) private var dismiss
+    @State private var transcript = false
+
+    private var shown: URL? { transcript ? entry.transcriptHTML : (entry.html ?? entry.transcriptHTML) }
 
     var body: some View {
         NavigationStack {
-            Group {
-                if let html = entry.html {
-                    WebPage(file: html, root: library)
+            VStack(spacing: 0) {
+                if entry.html != nil, entry.transcriptHTML != nil {
+                    Picker("Show", selection: $transcript) {
+                        Text("Digest").tag(false)
+                        Text("Full transcript").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal)
+                    .padding(.vertical, 8)
+                }
+                if let html = shown {
+                    WebPage(file: html, root: library).id(html)
                 } else {
                     Text("Not ready yet.")
                 }
@@ -364,7 +397,7 @@ private struct DigestReader: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
                 ToolbarItem(placement: .primaryAction) {
-                    if let html = entry.html {
+                    if let html = shown {
                         let docx = html.deletingPathExtension().appendingPathExtension("docx")
                         let items = FileManager.default.fileExists(atPath: docx.path) ? [html, docx] : [html]
                         ShareLink(items: items) { Image(systemName: "square.and.arrow.up") }
