@@ -2,10 +2,12 @@
 
 ## Pending Items
 
-### P2 - Talking about a video (FR-90, plan-082): step 1 built, not released, not heard by a person (2026-11-29)
+### P2 - Talking about a video (FR-90, plan-082): step 1 released in build 100 (2026-11-29)
+**Release:** commit `96a13c7`, Mac build 100 notarized (dmg SHA-256 `1d9bda96dc1b9e65af97e5eb1e0f1c773176fc01fc6da064b98adc0f0b68f38b`), GitHub release `v0.1.0-b100`, cask `0.1.0,100`; iPhone build 8 installed (the deletion only). The user talked to it from the terminal (`untype video-talk`) before the build and found the sound good. Still to check in the installed app: the window, dictating during a conversation, `focused_input.ok=true`.
+
 **Request** (user): a real-time spoken conversation about a video with Gemini Live or OpenAI Realtime, with a web search tool, on the Mac and the iPhone; later a tool that writes a document from the conversation. **Done (step 1):** shared code, Mac window, `untype video-talk`; 605 tests pass; the iPhone app compiles. A recorded Greek question went through the Swift code with both models (heard, searched the web, answered in Greek, saved). **Open:** (a) nobody has talked to it through a loudspeaker and microphone: echo removal, interruption and the delay are unknown until the user tries `untype video-talk <folder>` from a terminal; (b) the settings are not in the user's `.env` yet (`UNTYPE_VIDEO_TALK_*`, `TAVILY_API_KEY`, `UNTYPE_WEB_SEARCH_*`: configuration guide); (c) a 15-minute Gemini session (reconnection) was not run; (d) step 2, the iPhone; (e) step 3, the document tool; (f) a search-in-transcript tool for videos above about 100 000 tokens.
 
-### P3 - Deleting a video from the library (FR-89): built, not released (2026-11-29)
+### P3 - Deleting a video from the library (FR-89): released in build 100, iPhone build 8 (2026-11-29)
 **Request** (user): delete videos digested or transcribed by mistake, so they do not stay in the library taking space. **Done:** `VideoDigestEntry.delete()`/`size`; Mac window: trash button and the row's menu ("Delete…"), confirmation with the size, to the Trash (checked on a test folder in iCloud Drive: it went to iCloud's `.Trash`); iPhone: swipe → Delete, confirmation, deleted from iCloud Drive. 597 tests; iOS compiled for the simulator. **Pending:** Mac build and iPhone install; the user's check.
 
 ### P2 - Video full transcript (FR-88): released in build 99, iPhone build 7 installed (2026-11-29)
