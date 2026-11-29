@@ -1,6 +1,6 @@
 # plan-085 — When a language model step does not run (FR-94)
 
-Status: **built, not released** (2026-11-30). `swift build`, 652/652 tests (32 new). The overlay notice, the notification, the Settings rows and the warm-session restart after a key change have not been run in the app yet (see "To check").
+Status: **built, not released** (2026-11-30). `swift build`, 657/657 tests (37 new). Run by the user from a debug build (`.build/debug/untype ui`) with the Azure key still broken: the overlay notice and the spaces fix work, `focused_input.ok=true`. Not run yet: the notification (a debug build is not an app bundle), the Settings rows, the warm-session restart after a key change.
 
 ## Request (user, 2026-11-29/30)
 
@@ -49,6 +49,11 @@ First line: `Not translated`, `Not refined`, `Not refined or translated`, `No an
 
 **P2.** Settings → Language Models, each slot: **Connection — Check** (`LLMConnectionCheck.run`: the slot alone, the primary even while "Use a language model" is off, one request with the text "OK"), the result in a line (`Works · azure-openai/gpt-4.1 · 0.6 s`, `Azure OpenAI key rejected (HTTP 401)`, `openai is not set up correctly: …`) and what to do under it. Primary on `azure-openai`: **Deployment in use** when it differs from the Model field (`gpt-4.1 (from AZURE_OPENAI_DEPLOYMENT)`), worked out without a request. Saving keys clears the results and restarts an idle warm session (not during a turn; one follows it anyway).
 
+## Found while testing it (2026-11-30)
+
+- **The overlay showed only "Not translated".** The plain notice drew only its headline; `noticeDetail` was drawn only on the "meeting saved" card. The pill now has a second, smaller line for the detail (headline one line, detail one line, the room the headline alone had).
+- **The "missing spaces" of the same turn.** iTerm2 reports the cells nothing was written to as U+0000, and Claude Code's renderer moves the cursor over the spaces between words instead of writing them: an Accessibility read of the user's screen showed `Το␀overlay␀είναι␀έτοιμο` (236 NULs, against 2 501 spaces). untype read the prompt with NULs for spaces: as many characters as it had typed (35/35) but other "words" (`sameWords` splits on whitespace; NUL is not whitespace), so the turn was taken for one the user had edited (plan-071) and the prompt was erased and retyped; with the translation failing, the retyped text was the read one, and the terminal dropped the NULs: glued words. With a translation that works, the model's text has real spaces, which hid it. `TerminalPromptParser.spacesForEmptyCells` turns NULs into spaces before the prompt box is parsed (every terminal prompt read goes through `box(in:)`: the turn's anchor, the read back at release, the rewrite, Push-to-Act), and `WindowTextCollector.ownText` does the same for the Window text operator. 5 tests; all fail with the fix removed.
+
 ## Push-to-talk and focused-input delivery
 
 Unchanged: hotkey listening, the gate (`HotkeySessionControl.open/close`), the recording and finalizing overlay, the release flow and delivery. Changed: the stop completion ends with `finishTurnOverlay()` (the notice, or `hideAfterDelay()` as before); the press clears a notice left from an earlier turn; the session start resolves through `LLMSetup` (the same arguments when nothing is wrong), so a broken language model no longer keeps the session from starting.
@@ -59,6 +64,7 @@ Unchanged: hotkey listening, the gate (`HotkeySessionControl.open/close`), the r
 - Mutation: P3 giving up at the first failure fails 3 tests; the controller never reporting fails 4.
 - The 620 earlier tests pass. One of them (`protocolControllerWarningsAreFailOpenWhenRefinerIsMissing`) caught a regression on the way: the missing-model closure captured `[weak self]` and also mutated a local array, and `self` was nil inside it (the plain `[weak self]` closure it replaced worked). The closures run only within the method, so they now hold `self` strongly.
 - Live, by hand (2026-11-29): `curl` to the endpoint with the stored key answers 401 for both deployment names, so the cause is the key, not the model.
+- Debug build, by the user (2026-11-30), Translate on, push-to-talk into a Claude Code prompt in iTerm2, key still broken. 22:32, before the two fixes above: translate failed (401), `language model step not run: key_rejected (azure-openai/gpt-4.1)`, the overlay said only "Not translated", the turn was wrongly "edited in the field", retyped (`field-text-retyped`) and glued. 22:42, after them: the same failure reported, the overlay in two lines, no "edited" turn, delivered `live-typed` with its spaces, `focused_input.ok=true`.
 
 ## To check in the app (with the Azure key still broken)
 
@@ -73,4 +79,3 @@ Unchanged: hotkey listening, the gate (`HotkeySessionControl.open/close`), the r
 
 - `openai` (direct) still has no client; the transport exists (`ProviderConfig.openAICompatible`, used by `deepseek`), so it would be a resolver change. Not asked for.
 - The latency log still records a turn whose translation failed as delivered; an `operator_failures` field was proposed (P4) and not asked for.
-- The "missing spaces" report of the same turn is not explained (see the issue register).

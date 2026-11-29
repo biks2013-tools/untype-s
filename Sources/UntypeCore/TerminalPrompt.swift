@@ -18,7 +18,7 @@ public enum TerminalPromptParser {
     /// The text in the last prompt box of `screen`: empty for an empty box,
     /// nil when there is no prompt box.
     public static func box(in screen: String) -> String? {
-        let lines = screen.components(separatedBy: "\n")
+        let lines = spacesForEmptyCells(screen).components(separatedBy: "\n")
         var bottom = lines.count - 1
         while bottom > 0 {
             guard isRule(lines[bottom]) else {
@@ -39,6 +39,16 @@ public enum TerminalPromptParser {
             bottom = top
         }
         return nil
+    }
+
+    /// The screen with each empty cell as a space. A terminal reports a
+    /// cell nothing was written to as U+0000, and Claude Code's renderer
+    /// moves the cursor over a space instead of writing it, so in iTerm2
+    /// its words come separated by NULs. Read as they are, a dictation
+    /// looked edited (its words no longer matched) and, retyped, lost its
+    /// spaces: the terminal drops the NULs (plan-085).
+    static func spacesForEmptyCells(_ screen: String) -> String {
+        screen.replacingOccurrences(of: "\u{0}", with: " ")
     }
 
     /// A horizontal rule, possibly with a label in it

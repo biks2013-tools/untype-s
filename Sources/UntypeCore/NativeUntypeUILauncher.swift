@@ -5832,15 +5832,28 @@ private struct UntypeOverlayView: View {
             } else if let notice = controller.notice, controller.noticeAction != nil {
                 savedCard(notice)
             } else if let notice = controller.notice {
-                Text(notice)
-                    .font(.system(size: 11, weight: .semibold, design: .rounded))
-                    .foregroundStyle(Color.white)
-                    .multilineTextAlignment(.center)
-                    .lineLimit(2)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Capsule(style: .continuous).fill(Color.black.opacity(0.7)))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                // A second, smaller line when the notice has a detail (why a
+                // language model step did not run, plan-085); the two lines
+                // take the room the headline alone may take.
+                VStack(spacing: 1) {
+                    Text(notice)
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .foregroundStyle(Color.white)
+                        .lineLimit(controller.noticeDetail == nil ? 2 : 1)
+                    if let detail = controller.noticeDetail {
+                        Text(detail)
+                            .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                            .foregroundStyle(Color.white.opacity(0.8))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Capsule(style: .continuous).fill(Color.black.opacity(0.7)))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .accessibilityElement(children: .combine)
             } else if showsTray {
                 trayControls
                     .transition(.opacity)
