@@ -1,6 +1,6 @@
 cask "untype" do
-  version "0.1.0,103"
-  sha256 "754a87918a97444683a1e4a6965a28d0cbf457a886a76ad3f8b80c9b288b2aa1"
+  version "0.1.0,104"
+  sha256 "1048feeea70ae36e409131375b5452ece255988299ba2c62eeac4d9ea61399b9"
 
   url "https://github.com/biks2013-tools/untype-s/releases/download/v#{version.csv.first}-b#{version.csv.second}/untype-#{version.csv.first}.dmg"
   name "untype"
