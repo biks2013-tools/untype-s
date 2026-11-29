@@ -1,6 +1,6 @@
 # plan-081 — Full video transcript (FR-88)
 
-Status: **built, not released** (2026-11-29): core, Mac window and command, iPhone Videos tab and share extension; 596 tests pass; tried on three real videos (design, "Full transcript"). Not yet in a Mac build or on the iPhone.
+Status: **done** (2026-11-29): Mac build 99 (released), iPhone build 7 (installed); 596 tests pass; tried on three real videos (design, "Full transcript").
 
 ## Request (user, 2026-11-29)
 
