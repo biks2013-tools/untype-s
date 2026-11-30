@@ -81,8 +81,9 @@ final class VideoTalkPhone: ObservableObject {
             }
             conversation.onDemand = settings.talkOnDemand
             // Counts and times only (the core never logs what is said or searched).
-            conversation.onEvent = { line in DictationEngine.log.info("\(line, privacy: .public)") }
-            audio.onFilter = { line in DictationEngine.log.info("\(line, privacy: .public)") }
+            conversation.onEvent = { line in DictationEngine.log.notice("\(line, privacy: .public)") }
+            audio.onFilter = { line in DictationEngine.log.notice("\(line, privacy: .public)") }
+            audio.onNote = { line in DictationEngine.log.notice("\(line, privacy: .public)") }
             self.conversation = conversation
             // The buttons follow the conversation's state.
             watching = conversation.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }

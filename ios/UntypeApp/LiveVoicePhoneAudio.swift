@@ -23,11 +23,14 @@ final class LiveVoicePhoneAudio: LiveVoiceAudio, @unchecked Sendable {
     private var itemSeconds: TimeInterval = 0
     private var routeChanges: NSObjectProtocol?
     private var gate = LiveVoiceBargeInGate()
+    private var saidRoute = false
     /// Sound still in the room after the last of the model's voice was played.
     private static let echoTail: TimeInterval = 0.3
 
     /// The filter's account of each answer (numbers only), for the log.
     var onFilter: (@Sendable (String) -> Void)?
+    /// What the loudspeaker's side did (where the sound goes, restarts), for the log.
+    var onNote: (@Sendable (String) -> Void)?
 
     /// The phone's own microphone or headphones', as the route is now.
     var noiseReduction: LiveVoiceNoiseReduction? {
@@ -52,6 +55,11 @@ final class LiveVoicePhoneAudio: LiveVoiceAudio, @unchecked Sendable {
             try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth])
             try session.setActive(true)
             try engine.inputNode.setVoiceProcessingEnabled(true)
+            // A voice chat may start on the earpiece, where the model is hardly heard.
+            if session.currentRoute.outputs.contains(where: { $0.portType == .builtInReceiver }) {
+                try session.overrideOutputAudioPort(.speaker)
+                onNote?("video talk audio: the sound was going to the earpiece, moved to the loudspeaker")
+            }
             // The automatic gain raised small sounds while the user was silent,
             // and would make the filter's level meaningless.
             engine.inputNode.isVoiceProcessingAGCEnabled = false
@@ -88,6 +96,16 @@ final class LiveVoicePhoneAudio: LiveVoiceAudio, @unchecked Sendable {
                 microphone(filtered.send)
             }
         }
+        // Headphones connected or removed, or iOS changing the voice processing's
+        // format, stop the engine: start it again (watched from before it starts,
+        // as the first change can come at once).
+        routeChanges = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
+            guard let self else { return }
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            guard self.running else { return }
+            self.revive("the audio setup changed")
+        }
         engine.prepare()
         do {
             try engine.start()
@@ -97,14 +115,39 @@ final class LiveVoicePhoneAudio: LiveVoiceAudio, @unchecked Sendable {
         }
         player.play()
         lock.withLock { running = true }
-        // Headphones connected or removed stop the engine: start it again.
-        routeChanges = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
-            guard let self, self.lock.withLock({ self.running }), !self.engine.isRunning else {
-                return
+        onNote?("video talk audio: started, \(Self.routeDescription())")
+    }
+
+    /// Brings the engine and the player back when they are not running, so
+    /// the model's voice is heard. Call with the lock held.
+    private func revive(_ reason: String) {
+        var done: [String] = []
+        if !engine.isRunning {
+            // After a change the old connection may carry nothing.
+            engine.disconnectNodeOutput(player)
+            engine.connect(player, to: engine.mainMixerNode, format: format)
+            do {
+                try engine.start()
+                done.append("engine started again")
+            } catch {
+                done.append("engine could not start again")
             }
-            try? self.engine.start()
-            self.player.play()
+            playEnd = 0
         }
+        if engine.isRunning, !player.isPlaying {
+            player.play()
+            done.append("player started again")
+        }
+        if !done.isEmpty {
+            onNote?("video talk audio: \(reason): \(done.joined(separator: ", ")), \(Self.routeDescription())")
+        }
+    }
+
+    /// Where the sound goes and how loud the phone is set (no names of devices).
+    private static func routeDescription() -> String {
+        let session = AVAudioSession.sharedInstance()
+        let outputs = session.currentRoute.outputs.map(\.portType.rawValue).joined(separator: "+")
+        return "output \(outputs.isEmpty ? "none" : outputs), volume \(Int((session.outputVolume * 100).rounded()))%"
     }
 
     /// The microphone through the gate, which guards while the model's voice plays.
@@ -145,6 +188,14 @@ final class LiveVoicePhoneAudio: LiveVoiceAudio, @unchecked Sendable {
             return
         }
         let now = ProcessInfo.processInfo.systemUptime
+        // An answer that begins: make sure it will be heard.
+        if playEnd + 1 < now {
+            revive("an answer began")
+            if engine.isRunning, player.isPlaying, !saidRoute {
+                saidRoute = true
+                onNote?("video talk audio: first answer, \(Self.routeDescription())")
+            }
+        }
         let startAt = max(now, playEnd)
         player.scheduleBuffer(buffer)
         playEnd = startAt + seconds
