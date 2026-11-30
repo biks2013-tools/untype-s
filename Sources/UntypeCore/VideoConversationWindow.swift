@@ -112,7 +112,8 @@ final class VideoTalkModel: ObservableObject {
         loading = false
     }
 
-    func start() {
+    /// `continuing`: an earlier conversation to go on from (FR-95).
+    func start(continuing: VideoConversationRecord.Saved? = nil) {
         guard entry != nil || agentLibrary != nil, !isTalking else { return }
         problem = nil
         reading = nil
@@ -139,9 +140,9 @@ final class VideoTalkModel: ObservableObject {
                 guard let transcribe else {
                     throw VideoDigestError.configuration("The agent cannot transcribe videos here.")
                 }
-                conversation = VideoAgent.conversation(library: agentLibrary, settings: settings, audio: audio, documents: documents, changed: changed, transcribe: transcribe)
+                conversation = VideoAgent.conversation(library: agentLibrary, settings: settings, audio: audio, documents: documents, changed: changed, continuing: continuing, transcribe: transcribe)
             } else if let entry {
-                conversation = try VideoConversation(folder: VideoDigestFolder(url: entry.folder), settings: settings, audio: audio, documents: documents)
+                conversation = try VideoConversation(folder: VideoDigestFolder(url: entry.folder), settings: settings, audio: audio, documents: documents, continuing: continuing)
             } else {
                 return
             }
@@ -191,7 +192,7 @@ struct VideoConversationView: View {
                     }
                     ForEach(LiveVoiceProvider.allCases, id: \.self) { Text($0.title).tag(LiveVoiceProvider?.some($0)) }
                 }
-                .frame(maxWidth: 260)
+                .frame(maxWidth: 300)
                 .disabled(model.isTalking)
                 Spacer()
                 if model.isTalking {
@@ -200,8 +201,8 @@ struct VideoConversationView: View {
                     }
                     Button("End") { model.end() }
                 } else {
-                    Button("Talk") { model.start() }
-                        .keyboardShortcut(.defaultAction)
+                    Button(model.reading == nil ? "Talk" : "New conversation") { model.start() }
+                        .keyboardShortcut(model.reading == nil ? .defaultAction : nil)
                         .disabled(model.provider == nil)
                 }
             }
@@ -229,6 +230,10 @@ struct VideoConversationView: View {
                     Spacer()
                     Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([reading.file]) }
                     Button("Close") { model.reading = nil }
+                    Button("Continue") { model.start(continuing: reading) }
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(model.provider == nil)
+                        .help("Go on with this conversation: the model is told what was said, and the new turns are added to it.")
                 }
                 VideoConversationTurnList(turns: reading.record.turns, modelName: reading.record.provider.title)
             } else if let conversation = model.conversation {
@@ -247,6 +252,7 @@ struct VideoConversationView: View {
                         Menu("Earlier conversations (\(model.earlier.count))") {
                             ForEach(model.earlier) { saved in
                                 Button("\(saved.record.started.formatted(date: .abbreviated, time: .shortened)) · \(saved.record.turns.count) turns") { model.reading = saved }
+                                    .help("Read it; Continue goes on with it")
                             }
                         }
                         .frame(maxWidth: 260)

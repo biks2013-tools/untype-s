@@ -84,10 +84,14 @@ final class AppSettings: ObservableObject {
     static let openAIKeyName = VideoConversationSettings.openAIKeyKey
     static let geminiKeyName = VideoConversationSettings.geminiKeyKey
     static let searchKeyName = WebSearchSettings.keyKey
+    static let azureTalkKeyName = VideoConversationSettings.azureKeyKey
     @AppStorage("talk.provider") var talkProviderRaw = ""
     @AppStorage("talk.geminiModel") var talkGeminiModel = ""
     @AppStorage("talk.openAIModel") var talkOpenAIModel = ""
     @AppStorage("talk.openAITranscriptionModel") var talkOpenAITranscriptionModel = ""
+    @AppStorage("talk.azureEndpoint") var talkAzureEndpoint = ""
+    @AppStorage("talk.azureDeployment") var talkAzureDeployment = ""
+    @AppStorage("talk.azureTranscription") var talkAzureTranscription = ""
     /// The microphone opens only on "Speak" (for places where others talk).
     @AppStorage("talk.onDemand") var talkOnDemand = false
     /// Numbers as typed; empty until the user gives one.
@@ -224,25 +228,39 @@ final class AppSettings: ObservableObject {
         guard let provider = talkProvider else {
             throw AppError("Choose the voice model in Settings → Talking about a video.")
         }
-        let model = (provider == .gemini ? talkGeminiModel : talkOpenAIModel).trimmingCharacters(in: .whitespaces)
-        guard !model.isEmpty else {
-            throw AppError("Enter the \(provider.title) model's name in Settings → Talking about a video.")
-        }
-        guard let key = KeychainStore.read(provider == .gemini ? Self.geminiKeyName : Self.openAIKeyName) else {
-            throw AppError("Enter the \(provider == .gemini ? "Google" : "OpenAI") key in Settings → Talking about a video.")
-        }
-        var transcription: String?
-        if provider == .openai {
-            let name = talkOpenAITranscriptionModel.trimmingCharacters(in: .whitespaces)
-            guard !name.isEmpty else {
-                throw AppError("Enter the model that writes down what you say in Settings → Talking about a video.")
+        func required(_ text: String, _ name: String) throws -> String {
+            let value = text.trimmingCharacters(in: .whitespaces)
+            guard !value.isEmpty else {
+                throw AppError("Enter \(name) in Settings → Talking about a video.")
             }
-            transcription = name
+            return value
+        }
+        func key(_ keyName: String, _ name: String) throws -> String {
+            guard let key = KeychainStore.read(keyName) else {
+                throw AppError("Enter the \(name) key in Settings → Talking about a video.")
+            }
+            return key
+        }
+        let model: String, apiKey: String
+        var transcription: String?, endpoint: String?
+        switch provider {
+        case .gemini:
+            model = try required(talkGeminiModel, "the Gemini Live model's name")
+            apiKey = try key(Self.geminiKeyName, "Google")
+        case .openai:
+            model = try required(talkOpenAIModel, "the OpenAI Realtime model's name")
+            apiKey = try key(Self.openAIKeyName, "OpenAI")
+            transcription = try required(talkOpenAITranscriptionModel, "the model that writes down what you say")
+        case .azure:
+            endpoint = try required(talkAzureEndpoint, "the Azure endpoint")
+            model = try required(talkAzureDeployment, "the Azure realtime deployment's name")
+            transcription = try required(talkAzureTranscription, "the Azure transcription deployment's name")
+            apiKey = try key(Self.azureTalkKeyName, "Azure")
         }
         guard let searchKey = KeychainStore.read(Self.searchKeyName) else {
             throw AppError("Enter the Tavily key (web search) in Settings → Talking about a video.")
         }
-        return VideoConversationSettings(provider: provider, model: model, apiKey: key, transcriptionModel: transcription, searchKey: searchKey, search: try searchSettings())
+        return VideoConversationSettings(provider: provider, model: model, apiKey: apiKey, transcriptionModel: transcription, endpoint: endpoint, searchKey: searchKey, search: try searchSettings())
     }
 
     // MARK: - Dictionary

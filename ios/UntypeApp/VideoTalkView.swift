@@ -40,7 +40,8 @@ final class VideoTalkPhone: ObservableObject {
     }
 
     /// `entry` nil: the video agent (FR-91), which transcribes through `videos`.
-    func start(_ entry: VideoDigestEntry?, library: URL?, settings: AppSettings, videos: VideoDigestPhone) {
+    /// `continuing`: an earlier conversation to go on from (FR-95).
+    func start(_ entry: VideoDigestEntry?, library: URL?, settings: AppSettings, videos: VideoDigestPhone, continuing: VideoConversationRecord.Saved? = nil) {
         guard !isTalking else { return }
         problem = nil
         // During a call iOS gives the microphone to the call alone.
@@ -67,20 +68,21 @@ final class VideoTalkPhone: ObservableObject {
             }
             let conversation: VideoConversation
             if let entry {
-                conversation = try VideoConversation(folder: VideoDigestFolder(url: entry.folder), settings: talk, audio: audio, documents: documents)
+                conversation = try VideoConversation(folder: VideoDigestFolder(url: entry.folder), settings: talk, audio: audio, documents: documents, continuing: continuing)
             } else {
                 guard let library else {
                     throw AppError("Choose the videos folder first.")
                 }
                 conversation = VideoAgent.conversation(library: library, settings: talk, audio: audio, documents: documents, changed: {
                     Task { @MainActor in videos.refresh() }
-                }, transcribe: { url in
+                }, continuing: continuing, transcribe: { url in
                     try await videos.transcribe(url, settings: settings)
                 })
             }
             conversation.onDemand = settings.talkOnDemand
             // Counts and times only (the core never logs what is said or searched).
             conversation.onEvent = { line in DictationEngine.log.info("\(line, privacy: .public)") }
+            audio.onFilter = { line in DictationEngine.log.info("\(line, privacy: .public)") }
             self.conversation = conversation
             // The buttons follow the conversation's state.
             watching = conversation.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
@@ -175,7 +177,7 @@ struct VideoTalkView: View {
                     if settings.talkProvider == nil {
                         Text("Choose…").tag("")
                     }
-                    ForEach(LiveVoiceProvider.allCases, id: \.rawValue) { Text($0.title).tag($0.rawValue) }
+                    ForEach(LiveVoiceProvider.allCases, id: \.rawValue) { Text($0.shortTitle).tag($0.rawValue) }
                 }
                 .pickerStyle(.segmented)
                 .disabled(talk.isTalking)
@@ -190,18 +192,30 @@ struct VideoTalkView: View {
                             MuteButton(conversation: conversation)
                         }
                     } else {
-                        Button {
-                            if meetings.isActive || engine.isBusy {
-                                talk.problem = "Finish the dictation or the meeting first: they use the microphone."
-                            } else {
-                                reading = nil
-                                talk.start(entry, library: library, settings: settings, videos: videos)
+                        if let reading {
+                            Button {
+                                begin(continuing: reading)
+                            } label: {
+                                Label("Continue", systemImage: "arrow.uturn.forward").frame(maxWidth: .infinity)
                             }
-                        } label: {
-                            Label("Talk", systemImage: "waveform.and.mic").frame(maxWidth: .infinity)
+                            .buttonStyle(.borderedProminent)
+                            .disabled(settings.talkProvider == nil)
+                            Button {
+                                begin(continuing: nil)
+                            } label: {
+                                Label("New", systemImage: "waveform.and.mic")
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(settings.talkProvider == nil)
+                        } else {
+                            Button {
+                                begin(continuing: nil)
+                            } label: {
+                                Label("Talk", systemImage: "waveform.and.mic").frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(settings.talkProvider == nil)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(settings.talkProvider == nil)
                     }
                 }
 
@@ -285,6 +299,16 @@ struct VideoTalkView: View {
             }
         }
         .interactiveDismissDisabled(talk.isTalking)
+    }
+
+    /// Starts a conversation: a new one, or the one being read, continued.
+    private func begin(continuing: VideoConversationRecord.Saved?) {
+        if meetings.isActive || engine.isBusy {
+            talk.problem = "Finish the dictation or the meeting first: they use the microphone."
+        } else {
+            reading = nil
+            talk.start(entry, library: library, settings: settings, videos: videos, continuing: continuing)
+        }
     }
 
     private func number(_ label: String, _ text: Binding<String>) -> some View {

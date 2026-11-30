@@ -69,6 +69,12 @@ struct SettingsView: View {
                         plainField("Model (for example: gpt-realtime-2.1)", $settings.talkOpenAIModel)
                         plainField("Writes down what you say (for example: gpt-4o-transcribe)", $settings.talkOpenAITranscriptionModel)
                     }
+                    if settings.talkProvider == .azure {
+                        KeyField(title: "Azure key", name: AppSettings.azureTalkKeyName)
+                        plainField("Endpoint (for example: https://name.openai.azure.com)", $settings.talkAzureEndpoint)
+                        plainField("Realtime deployment (for example: gpt-realtime-2.1)", $settings.talkAzureDeployment)
+                        plainField("Transcription deployment (for example: gpt-4o-transcribe)", $settings.talkAzureTranscription)
+                    }
                     if settings.talkProvider != nil {
                         KeyField(title: "Tavily key (web search)", name: AppSettings.searchKeyName)
                         LabeledContent("Results of a search") { numberField("1–20", $settings.searchResults) }
@@ -78,7 +84,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Talking about a video")
                 } footer: {
-                    Text("In Videos, swipe a video and tap Talk: a voice model that has the video's transcript and a web search answers aloud. The provider charges each minute. The Google key is the same one as for Google Gemini above.")
+                    Text("In Videos, swipe a video and tap Talk: a voice model that has the video's transcript and a web search answers aloud. The provider charges each minute. The Google key is the same one as for Google Gemini above. Azure: the realtime and transcription models deployed in your Azure OpenAI (Microsoft Foundry) resource, with that resource's key.")
                 }
 
                 Section {

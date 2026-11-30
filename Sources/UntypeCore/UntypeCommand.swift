@@ -287,14 +287,16 @@ extension UntypeCommand {
     }
 
     static let videoTalkUsage = """
-    usage: untype video-talk <video folder> [--provider gemini|openai] [--llm-provider <provider> --llm-model <model>] [--audio-file <file> --seconds <n>]
+    usage: untype video-talk <video folder> [--provider gemini|openai|azure] [--continue <conversation .json>] [--llm-provider <provider> --llm-model <model>] [--audio-file <file> --seconds <n>]
 
     Talks about a video of the library with a speech-to-speech model that has its transcript and a web search.
     Speak after "listening"; press Return to end. The conversation is saved in the video's folder.
     Settings in ~/.tool-agents/untype/.env: UNTYPE_VIDEO_TALK_PROVIDER (or --provider), the provider's model
     (UNTYPE_VIDEO_TALK_GEMINI_MODEL with GOOGLE_API_KEY, or UNTYPE_VIDEO_TALK_OPENAI_MODEL and
-    UNTYPE_VIDEO_TALK_OPENAI_TRANSCRIPTION_MODEL with OPENAI_API_KEY), TAVILY_API_KEY, UNTYPE_WEB_SEARCH_RESULTS,
-    UNTYPE_WEB_SEARCH_CONTENTS, UNTYPE_WEB_SEARCH_CONTENT_CHARACTERS.
+    UNTYPE_VIDEO_TALK_OPENAI_TRANSCRIPTION_MODEL with OPENAI_API_KEY, or UNTYPE_VIDEO_TALK_AZURE_ENDPOINT,
+    UNTYPE_VIDEO_TALK_AZURE_DEPLOYMENT, UNTYPE_VIDEO_TALK_AZURE_TRANSCRIPTION_DEPLOYMENT with UNTYPE_VIDEO_TALK_AZURE_API_KEY),
+    TAVILY_API_KEY, UNTYPE_WEB_SEARCH_RESULTS, UNTYPE_WEB_SEARCH_CONTENTS, UNTYPE_WEB_SEARCH_CONTENT_CHARACTERS.
+    --continue: goes on with an earlier conversation about the video (a file in its .conversations folder).
     --llm-provider, --llm-model: the text model that writes a document from the conversation when asked for one ("write a document of what we said").
     --audio-file: a recorded question (PCM16 mono, 24 kHz) in place of the microphone, for --seconds seconds; nothing is played.
 
@@ -304,6 +306,7 @@ extension UntypeCommand {
     func videoTalk(_ argv: [String]) async -> Int32 {
         var folder: String?
         var provider: LiveVoiceProvider?
+        var continuing: String?
         var audioFile: String?
         var seconds: Double?
         var llmArguments = ["--refine"]
@@ -321,6 +324,7 @@ extension UntypeCommand {
                 }
                 provider = given
             case "--audio-file": audioFile = value()
+            case "--continue": continuing = value()
             case "--seconds": seconds = value().flatMap(Double.init)
             case "--llm-provider", "--llm-model":
                 let flag = argv[index]
@@ -350,8 +354,12 @@ extension UntypeCommand {
                 let llm = try ConfigResolver(requireProtocolOutputForHybrid: false).resolve(argv: llmArguments).llm
                 documents = VideoConversationDocuments(llm: { llm }, docx: { true }, written: { file in FileHandle.standardError.write(Data("… document: \(file.path)\n".utf8)) })
             }
+            let earlier = try continuing.map { path in
+                let file = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+                return VideoConversationRecord.Saved(file: file, record: try VideoDigestInbox.decoder.decode(VideoConversationRecord.self, from: Data(contentsOf: file)))
+            }
             let conversation = try await MainActor.run { [documents] in
-                let conversation = try VideoConversation(folder: VideoDigestFolder(url: URL(fileURLWithPath: (folder as NSString).expandingTildeInPath)), settings: settings, audio: audio, documents: documents)
+                let conversation = try VideoConversation(folder: VideoDigestFolder(url: URL(fileURLWithPath: (folder as NSString).expandingTildeInPath)), settings: settings, audio: audio, documents: documents, continuing: earlier)
                 conversation.onEvent = { line in FileHandle.standardError.write(Data("… \(line)\n".utf8)) }
                 return conversation
             }
@@ -401,7 +409,7 @@ extension UntypeCommand {
     }
 
     static let videoAgentUsage = """
-    usage: untype video-agent --llm-provider <provider> --llm-model <model> [--provider gemini|openai] [--library <folder>] [--audio-file <file>]…
+    usage: untype video-agent --llm-provider <provider> --llm-model <model> [--provider gemini|openai|azure] [--library <folder>] [--audio-file <file>]…
 
     The video agent by voice: new videos of the followed channels and of the topics, a chosen video made ready
     and talked about, followed and muted channels, web search. Press Return to end.

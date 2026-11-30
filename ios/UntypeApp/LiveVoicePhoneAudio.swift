@@ -6,6 +6,9 @@ import UntypeCore
 /// (FR-90). The audio session is a voice chat and the engine's voice
 /// processing is on, so iOS removes the model's own voice from what the
 /// microphone hears (on the Mac the app does that itself: plan-082).
+/// While the model speaks, a short sound (a click, a knock, what is left of
+/// its own voice) does not reach it, so it does not cut the answer off;
+/// speech that lasts does (plan-087, `LiveVoiceBargeInGate`).
 final class LiveVoicePhoneAudio: LiveVoiceAudio, @unchecked Sendable {
     private let lock = NSLock()
     private let engine = AVAudioEngine()
@@ -19,6 +22,18 @@ final class LiveVoicePhoneAudio: LiveVoiceAudio, @unchecked Sendable {
     private var itemStart: TimeInterval = 0
     private var itemSeconds: TimeInterval = 0
     private var routeChanges: NSObjectProtocol?
+    private var gate = LiveVoiceBargeInGate()
+    /// Sound still in the room after the last of the model's voice was played.
+    private static let echoTail: TimeInterval = 0.3
+
+    /// The filter's account of each answer (numbers only), for the log.
+    var onFilter: (@Sendable (String) -> Void)?
+
+    /// The phone's own microphone or headphones', as the route is now.
+    var noiseReduction: LiveVoiceNoiseReduction? {
+        let ports = AVAudioSession.sharedInstance().currentRoute.inputs.map(\.portType)
+        return ports.allSatisfy({ $0 == .builtInMic }) ? .farField : .nearField
+    }
 
     /// The microphone's level, 0 to 1.
     var onLevel: (@Sendable (Float) -> Void)?
@@ -37,6 +52,9 @@ final class LiveVoicePhoneAudio: LiveVoiceAudio, @unchecked Sendable {
             try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth])
             try session.setActive(true)
             try engine.inputNode.setVoiceProcessingEnabled(true)
+            // The automatic gain raised small sounds while the user was silent,
+            // and would make the filter's level meaningless.
+            engine.inputNode.isVoiceProcessingAGCEnabled = false
         } catch {
             throw AppError("The microphone and the loudspeaker could not be set up for a conversation: \(error.localizedDescription)")
         }
@@ -46,6 +64,7 @@ final class LiveVoicePhoneAudio: LiveVoiceAudio, @unchecked Sendable {
         let inputFormat = input.outputFormat(forBus: 0)
         let converter = try PCM16MonoConverter(inputFormat: inputFormat, sampleRate: LiveVoice.sampleRate)
         let onLevel = self.onLevel
+        let onFilter = self.onFilter
         input.installTap(onBus: 0, bufferSize: 2_048, format: inputFormat) { [weak self] buffer, _ in
             guard let self, let pcm = try? converter.convert(buffer), !pcm.isEmpty else {
                 return
@@ -61,7 +80,13 @@ final class LiveVoicePhoneAudio: LiveVoiceAudio, @unchecked Sendable {
                 }
                 onLevel(Float(peak) / 32_768)
             }
-            microphone(pcm)
+            let filtered = self.filter(pcm)
+            if let report = filtered.report, let onFilter {
+                onFilter(Self.describe(report))
+            }
+            if !filtered.send.isEmpty {
+                microphone(filtered.send)
+            }
         }
         engine.prepare()
         do {
@@ -80,6 +105,25 @@ final class LiveVoicePhoneAudio: LiveVoiceAudio, @unchecked Sendable {
             try? self.engine.start()
             self.player.play()
         }
+    }
+
+    /// The microphone through the gate, which guards while the model's voice plays.
+    private func filter(_ pcm: Data) -> (send: Data, report: LiveVoiceBargeInGate.Report?) {
+        lock.lock()
+        defer { lock.unlock() }
+        let guarding = running && playEnd + Self.echoTail > ProcessInfo.processInfo.systemUptime
+        return gate.process(pcm, guarding: guarding)
+    }
+
+    static func describe(_ report: LiveVoiceBargeInGate.Report) -> String {
+        var parts = ["video talk filter: \(report.heldBack) short sounds held back"]
+        if let loudest = report.loudestHeldBackDecibels {
+            parts.append("the loudest \(Int(loudest.rounded())) dBFS")
+        }
+        if let opened = report.openedAfterMilliseconds {
+            parts.append("let the user's voice through after \(opened) ms")
+        }
+        return parts.joined(separator: ", ")
     }
 
     func play(_ pcm: Data, item: String?) {

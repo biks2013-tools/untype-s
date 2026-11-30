@@ -240,6 +240,8 @@ public struct LLMSetupProblem: Error, Sendable, Equatable {
     }
 }
 
+// Both read the Mac app's settings (`UntypeUISettings`), which the iPhone does not have.
+#if os(macOS)
 public enum LLMSetup {
     /// The session configuration of the UI. When a language model is what
     /// keeps the configuration from resolving, or its client from being
@@ -470,3 +472,4 @@ public enum LLMConnectionCheck {
         }
     }
 }
+#endif

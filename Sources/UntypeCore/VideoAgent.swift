@@ -377,13 +377,20 @@ public enum VideoAgent {
         audio: LiveVoiceAudio,
         documents: VideoConversationDocuments? = nil,
         changed: (@Sendable () -> Void)? = nil,
+        continuing: VideoConversationRecord.Saved? = nil,
         transcribe: @escaping VideoAgentTools.Transcribe
     ) -> VideoConversation {
         let search = WebSearchTool(apiKey: settings.searchKey, settings: settings.search)
         let tools = VideoAgentTools(library: library, web: search, transcribe: transcribe)
         let instruction = VideoAgentTools.instruction + (documents == nil ? "" : "\n" + VideoConversationDocuments.instruction)
-        let conversation = VideoConversation(title: "Video agent", instruction: instruction, toolbox: tools, search: search, keptIn: conversations(in: library), settings: settings, audio: audio, documents: documents)
+        let conversation = VideoConversation(title: "Video agent", instruction: instruction, toolbox: tools, search: search, keptIn: conversations(in: library), settings: settings, audio: audio, documents: documents, continuing: continuing)
         tools.onChanged = changed
+        // A continued conversation goes on being kept with the videos it opened.
+        for path in continuing?.record.videos ?? [] {
+            if let folder = try? VideoDigestFolder(url: library.appendingPathComponent(path, isDirectory: true)), FileManager.default.fileExists(atPath: folder.url.path) {
+                conversation.alsoKeep(in: folder.conversations)
+            }
+        }
         // A video that is talked about keeps the conversation too.
         tools.onOpened = { [weak conversation] folder in
             Task { @MainActor in conversation?.alsoKeep(in: folder.conversations) }

@@ -13,20 +13,29 @@ public struct VideoConversationSettings: Sendable, Equatable {
     public static let openAITranscriptionKey = "UNTYPE_VIDEO_TALK_OPENAI_TRANSCRIPTION_MODEL"
     public static let geminiKeyKey = "GOOGLE_API_KEY"
     public static let openAIKeyKey = "OPENAI_API_KEY"
+    /// Azure (Microsoft Foundry): its own resource, deployment and key, since
+    /// the realtime models are often deployed apart from the chat models.
+    public static let azureEndpointKey = "UNTYPE_VIDEO_TALK_AZURE_ENDPOINT"
+    public static let azureDeploymentKey = "UNTYPE_VIDEO_TALK_AZURE_DEPLOYMENT"
+    public static let azureTranscriptionKey = "UNTYPE_VIDEO_TALK_AZURE_TRANSCRIPTION_DEPLOYMENT"
+    public static let azureKeyKey = "UNTYPE_VIDEO_TALK_AZURE_API_KEY"
 
     public var provider: LiveVoiceProvider
     public var model: String
     public var apiKey: String
     /// OpenAI: the model that writes down what the user said.
     public var transcriptionModel: String?
+    /// Azure: the resource's address (`model` is the deployment's name).
+    public var endpoint: String?
     public var searchKey: String
     public var search: WebSearchSettings
 
-    public init(provider: LiveVoiceProvider, model: String, apiKey: String, transcriptionModel: String?, searchKey: String, search: WebSearchSettings) {
+    public init(provider: LiveVoiceProvider, model: String, apiKey: String, transcriptionModel: String?, endpoint: String? = nil, searchKey: String, search: WebSearchSettings) {
         self.provider = provider
         self.model = model
         self.apiKey = apiKey
         self.transcriptionModel = transcriptionModel
+        self.endpoint = endpoint
         self.searchKey = searchKey
         self.search = search
     }
@@ -51,10 +60,10 @@ public struct VideoConversationSettings: Sendable, Equatable {
             let raw = value(providerKey)
             provider = LiveVoiceProvider(rawValue: raw.lowercased())
             if provider == nil, !raw.isEmpty {
-                throw VideoDigestError.configuration("\(providerKey) must be gemini or openai, not “\(raw)”.")
+                throw VideoDigestError.configuration("\(providerKey) must be gemini, openai or azure, not “\(raw)”.")
             }
         }
-        var model = "", apiKey = "", transcription: String?
+        var model = "", apiKey = "", transcription: String?, endpoint: String?
         switch provider {
         case .gemini:
             model = value(geminiModelKey)
@@ -63,6 +72,14 @@ public struct VideoConversationSettings: Sendable, Equatable {
             model = value(openAIModelKey)
             transcription = value(openAITranscriptionKey)
             apiKey = value(openAIKeyKey)
+        case .azure:
+            endpoint = value(azureEndpointKey)
+            model = value(azureDeploymentKey)
+            transcription = value(azureTranscriptionKey)
+            apiKey = value(azureKeyKey)
+            if let endpoint, !endpoint.isEmpty, !model.isEmpty {
+                _ = try LiveVoiceWire.azureURL(endpoint: endpoint, deployment: model)
+            }
         case nil:
             break
         }
@@ -71,7 +88,7 @@ public struct VideoConversationSettings: Sendable, Equatable {
         guard let provider, let search, missing.isEmpty else {
             throw VideoDigestError.configuration("Talking about a video needs these settings in ~/.tool-agents/untype/.env: \(missing.joined(separator: ", ")). (What each one is: docs/design/configuration-guide.md, “Talking about a video”.)")
         }
-        return VideoConversationSettings(provider: provider, model: model, apiKey: apiKey, transcriptionModel: transcription, searchKey: searchKey, search: search)
+        return VideoConversationSettings(provider: provider, model: model, apiKey: apiKey, transcriptionModel: transcription, endpoint: endpoint, searchKey: searchKey, search: search)
     }
 }
 
@@ -117,6 +134,39 @@ public enum VideoConversationContext {
         return lines.joined(separator: "\n")
     }
 
+    /// What was said in the conversation being continued, for the end of
+    /// the instruction: as many of the latest turns as fit in `tokens`.
+    /// `agent`: the video agent, whose lists and opened transcripts are gone.
+    public static func earlier(_ turns: [VideoConversationTurn], started: Date, agent: Bool, tokens: Int) -> String {
+        let lines = turns.compactMap { turn -> String? in
+            let text = turn.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return nil }
+            switch turn.role {
+            case .user: return "User: " + text
+            case .model: return "You: " + text
+            case .tool: return "(Tool) " + String(text.prefix(400))
+            }
+        }
+        var kept: [String] = []
+        var used = 0
+        for line in lines.reversed() {
+            let cost = estimatedTokens(line) + 1
+            guard used + cost <= tokens else { break }
+            kept.insert(line, at: 0)
+            used += cost
+        }
+        let date = ISO8601DateFormatter.string(from: started, timeZone: .current, formatOptions: [.withFullDate, .withTime, .withColonSeparatorInTime, .withSpaceBetweenDateAndTime])
+        var head = [
+            "",
+            "EARLIER IN THIS CONVERSATION",
+            "This conversation continues one that began on \(date). What was said in it follows\(kept.count < lines.count ? " (its oldest part left out)" : ""). Go on from there: do not repeat it unless asked, and do not greet the user again."
+        ]
+        if agent {
+            head.append("The numbers of the lists given then no longer hold, and the transcripts of the videos opened then are not here: call library_videos or new_videos again for a list, and open_video before you answer about what a video says.")
+        }
+        return (head + kept).joined(separator: "\n")
+    }
+
     /// The instruction for a video's folder. Refuses a video without a
     /// transcript on this device and one too long for the models.
     public static func instruction(for folder: VideoDigestFolder, tools: [LiveVoiceTool]) throws -> (title: String, instruction: String) {
@@ -153,6 +203,17 @@ public struct VideoConversationRecord: Codable, Sendable, Equatable {
     public var model: String
     public var started: Date
     public var turns: [VideoConversationTurn]
+    /// The video agent's: the videos it opened, as paths from the library
+    /// (each keeps a copy of the conversation). Nil for a video's own.
+    public var videos: [String]?
+
+    public init(provider: LiveVoiceProvider, model: String, started: Date, turns: [VideoConversationTurn], videos: [String]? = nil) {
+        self.provider = provider
+        self.model = model
+        self.started = started
+        self.turns = turns
+        self.videos = videos
+    }
 }
 
 extension VideoConversationRecord {
@@ -161,6 +222,11 @@ extension VideoConversationRecord {
         public let file: URL
         public let record: VideoConversationRecord
         public var id: String { file.path }
+
+        public init(file: URL, record: VideoConversationRecord) {
+            self.file = file
+            self.record = record
+        }
     }
 
     /// The documents written from conversations kept in a folder, newest first.
@@ -196,6 +262,12 @@ public protocol LiveVoiceAudio: AnyObject, Sendable {
     func stop() async
     /// The model gets silence in place of the microphone.
     var isMuted: Bool { get set }
+    /// The kind of microphone, for OpenAI's noise filter; nil sends none.
+    var noiseReduction: LiveVoiceNoiseReduction? { get }
+}
+
+public extension LiveVoiceAudio {
+    var noiseReduction: LiveVoiceNoiseReduction? { nil }
 }
 
 /// One spoken conversation about a video.
@@ -252,12 +324,16 @@ public final class VideoConversation: ObservableObject {
 
     /// Where the conversation is kept: every folder gets the same file.
     private var keptIn: [URL]
-    private let instruction: String
+    let instruction: String
     private let audio: LiveVoiceAudio
     private let toolbox: LiveVoiceToolbox
     private let search: WebSearchTool
     private let urlSession: URLSession
-    private let started = Date()
+    private var started = Date()
+    /// The name of the conversation's file (and its documents' first part);
+    /// set from the file of a conversation that is continued.
+    private var name: String?
+    private var stem: String { name ?? Self.stamp.string(from: started) }
     private let current = SessionBox()
     private var resumeHandle: String?
     private var reconnects = 0
@@ -270,28 +346,67 @@ public final class VideoConversation: ObservableObject {
     private var cutOff: String?
     private var answers = 0
     private var toolCalls = 0
+    /// Answers cut off by the user's voice (or by a sound taken for it).
+    private var interruptions = 0
 
     /// About one video (FR-90). Throws when the video has no transcript here or it is too long.
     /// `documents`: with it the model can write a document from the conversation (FR-92).
-    public convenience init(folder: VideoDigestFolder, settings: VideoConversationSettings, audio: LiveVoiceAudio, documents: VideoConversationDocuments? = nil, searchHTTP: @escaping WebSearchTool.HTTP = WebSearchTool.live, urlSession: URLSession = .shared) throws {
+    /// `continuing`: an earlier conversation about it, which goes on in the
+    /// same file; one the video agent had (a copy kept here) goes on in a new
+    /// file, so the agent's own copy is left as it was.
+    public convenience init(folder: VideoDigestFolder, settings: VideoConversationSettings, audio: LiveVoiceAudio, documents: VideoConversationDocuments? = nil, continuing: VideoConversationRecord.Saved? = nil, searchHTTP: @escaping WebSearchTool.HTTP = WebSearchTool.live, urlSession: URLSession = .shared) throws {
         let search = WebSearchTool(apiKey: settings.searchKey, settings: settings.search, http: searchHTTP)
         let (title, instruction) = try VideoConversationContext.instruction(for: folder, tools: WebSearchTool.tools + (documents == nil ? [] : [VideoConversationDocuments.tool]))
-        self.init(title: title, instruction: instruction, toolbox: search, search: search, keptIn: folder.conversations, settings: settings, audio: audio, documents: documents, urlSession: urlSession)
+        let sameFile = continuing.map { ($0.record.videos ?? []).isEmpty } ?? false
+        self.init(title: title, instruction: instruction, toolbox: search, search: search, keptIn: folder.conversations, settings: settings, audio: audio, documents: documents, continuing: continuing, sameFile: sameFile, urlSession: urlSession)
     }
 
     /// With any instruction and tools (the video agent, FR-91). `search`:
     /// the web search among the tools, whose sizes can change while talking.
     /// `keptIn`: the folder that gets the conversation's file.
-    public init(title: String, instruction: String, toolbox: LiveVoiceToolbox, search: WebSearchTool, keptIn: URL, settings: VideoConversationSettings, audio: LiveVoiceAudio, documents: VideoConversationDocuments? = nil, urlSession: URLSession = .shared) {
+    /// `continuing`: an earlier conversation to go on from (FR-95): the model
+    /// is given what was said, and the turns are shown again. `sameFile`:
+    /// it is saved over the earlier one's file (else in a new one).
+    public init(title: String, instruction: String, toolbox: LiveVoiceToolbox, search: WebSearchTool, keptIn: URL, settings: VideoConversationSettings, audio: LiveVoiceAudio, documents: VideoConversationDocuments? = nil, continuing saved: VideoConversationRecord.Saved? = nil, sameFile: Bool = true, urlSession: URLSession = .shared) {
         self.documents = documents
         self.title = title
-        self.instruction = instruction
+        if let continuing = saved?.record {
+            let agent = toolbox.tools.contains { $0.name == "open_video" }
+            let room = max(0, VideoConversationContext.tokenLimit - VideoConversationContext.estimatedTokens(instruction))
+            self.instruction = instruction + "\n" + VideoConversationContext.earlier(continuing.turns, started: continuing.started, agent: agent, tokens: room)
+        } else {
+            self.instruction = instruction
+        }
         self.toolbox = toolbox
         self.search = search
         self.keptIn = [keptIn]
         self.settings = settings
         self.audio = audio
         self.urlSession = urlSession
+        if let saved {
+            let continuing = saved.record
+            // Numbered anew: ids must be unique for the lists on screen.
+            turns = continuing.turns.filter { !$0.text.isEmpty }.enumerated().map { index, turn in
+                VideoConversationTurn(id: index, role: turn.role, text: turn.text, at: turn.at)
+            }
+            if sameFile {
+                // The file's own name, not one made again from the start
+                // (which depends on the time zone).
+                started = continuing.started
+                name = saved.file.deletingPathExtension().lastPathComponent
+            }
+        }
+        documentsWritten = Self.documentsWritten(in: keptIn, stamp: stem)
+    }
+
+    /// How many documents a continued conversation already has (its
+    /// documents are numbered on from there, not written over).
+    static func documentsWritten(in folder: URL, stamp: String) -> Int {
+        let prefix = stamp + "-document-"
+        return VideoConversationRecord.documents(in: folder).compactMap { file -> Int? in
+            let name = file.deletingPathExtension().lastPathComponent
+            return name.hasPrefix(prefix) ? Int(name.dropFirst(prefix.count)) : nil
+        }.max() ?? 0
     }
 
     /// The conversation is also kept in this folder from now on (a video
@@ -336,7 +451,7 @@ public final class VideoConversation: ObservableObject {
             state = .ended(error.localizedDescription)
             return
         }
-        onEvent("video talk: started with \(settings.provider.rawValue), about \(VideoConversationContext.estimatedTokens(instruction)) tokens to start with")
+        onEvent("video talk: \(turns.isEmpty ? "started" : "continued after \(turns.count) turns") with \(settings.provider.rawValue), about \(VideoConversationContext.estimatedTokens(instruction)) tokens to start with")
         connect()
     }
 
@@ -351,7 +466,9 @@ public final class VideoConversation: ObservableObject {
 
     private func connect() {
         let session = LiveVoiceSession(
-            .init(provider: settings.provider, model: settings.model, apiKey: settings.apiKey, transcriptionModel: settings.transcriptionModel, instruction: instruction, tools: tools, resumeHandle: resumeHandle),
+            .init(provider: settings.provider, model: settings.model, apiKey: settings.apiKey, transcriptionModel: settings.transcriptionModel, endpoint: settings.endpoint, instruction: instruction, tools: tools, resumeHandle: resumeHandle,
+                  // Azure's realtime is not known to take it (plan-087): only OpenAI's.
+                  noiseReduction: settings.provider == .openai ? audio.noiseReduction : nil),
             urlSession: urlSession
         )
         current.session = session
@@ -443,6 +560,10 @@ public final class VideoConversation: ObservableObject {
     /// playback to the app, so it is told how much of the answer was heard.
     private func stopPlayback() {
         let played = audio.interrupt()
+        if played.item != nil || played.playedMilliseconds > 0 {
+            interruptions += 1
+            onEvent("video talk: interruption \(interruptions) cut off an answer after \(played.playedMilliseconds) ms of it")
+        }
         if let item = played.item {
             cutOff = item
             current.session?.interrupted(item: item, playedMilliseconds: played.playedMilliseconds)
@@ -548,7 +669,7 @@ public final class VideoConversation: ObservableObject {
             let document = try await VideoConversationDocumentWriter(llm: llm).write(material, focus: given["focus"] as? String ?? "", language: language, title: given["title"] as? String)
             let page = VideoConversationDocumentPage(document: document, material: material, voiceModel: "\(settings.provider.title) (\(settings.model))", textModel: llm.model)
             documentsWritten += 1
-            let name = "\(Self.stamp.string(from: started))-document-\(documentsWritten)"
+            let name = "\(stem)-document-\(documentsWritten)"
             let html = Data(page.html().utf8)
             let docx = documents.docx() ? try page.docx() : nil
             var shown: URL?
@@ -625,12 +746,24 @@ public final class VideoConversation: ObservableObject {
         let audio = self.audio
         Task { await audio.stop() }
         save()
-        onEvent("video talk: ended after \(Int(Date().timeIntervalSince(started))) s, \(answers) answers, \(toolCalls) tool calls\(reason == nil ? "" : " (closed by the service)")")
+        onEvent("video talk: ended after \(Int(Date().timeIntervalSince(started))) s, \(answers) answers, \(interruptions) interrupted, \(toolCalls) tool calls\(reason == nil ? "" : " (closed by the service)")")
+    }
+
+    /// The videos the agent opened, as paths from the library (nil for a video's own).
+    private var videosKept: [String]? {
+        guard keptIn.count > 1 else {
+            return nil
+        }
+        let library = keptIn[0].deletingLastPathComponent().standardizedFileURL.path + "/"
+        return keptIn.dropFirst().compactMap { kept in
+            let video = kept.deletingLastPathComponent().standardizedFileURL.path
+            return video.hasPrefix(library) ? String(video.dropFirst(library.count)) : nil
+        }
     }
 
     /// Where this conversation is kept.
     public var file: URL {
-        keptIn[0].appendingPathComponent(Self.stamp.string(from: started) + ".json")
+        keptIn[0].appendingPathComponent(stem + ".json")
     }
 
     private static let stamp: DateFormatter = {
@@ -646,7 +779,7 @@ public final class VideoConversation: ObservableObject {
             return
         }
         do {
-            let record = try VideoDigestInbox.encoder.encode(VideoConversationRecord(provider: settings.provider, model: settings.model, started: started, turns: said))
+            let record = try VideoDigestInbox.encoder.encode(VideoConversationRecord(provider: settings.provider, model: settings.model, started: started, turns: said, videos: videosKept))
             for (index, folder) in keptIn.enumerated() {
                 // A video deleted meanwhile must not come back as a folder with only this file in it.
                 if index > 0, !FileManager.default.fileExists(atPath: folder.deletingLastPathComponent().path) {

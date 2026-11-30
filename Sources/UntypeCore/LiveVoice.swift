@@ -1,7 +1,8 @@
 import Foundation
 
 // A spoken conversation with a speech-to-speech model (FR-90, plan-082):
-// Gemini Live or OpenAI Realtime over a WebSocket, with tools the app runs.
+// Gemini Live, OpenAI Realtime or OpenAI Realtime on Azure (Microsoft
+// Foundry) over a WebSocket, with tools the app runs.
 // Audio both ways is PCM16 mono at `LiveVoice.sampleRate`.
 
 public enum LiveVoice {
@@ -12,12 +13,29 @@ public enum LiveVoice {
 public enum LiveVoiceProvider: String, CaseIterable, Sendable, Codable {
     case gemini
     case openai
+    /// OpenAI's realtime models deployed in the user's Azure (Microsoft Foundry) resource.
+    case azure
 
     public var title: String {
         switch self {
         case .gemini: return "Gemini Live"
         case .openai: return "OpenAI Realtime"
+        case .azure: return "Azure OpenAI Realtime"
         }
+    }
+
+    /// For a narrow picker (the iPhone's).
+    public var shortTitle: String {
+        switch self {
+        case .gemini: return "Gemini"
+        case .openai: return "OpenAI"
+        case .azure: return "Azure"
+        }
+    }
+
+    /// Speaks OpenAI's realtime messages (OpenAI and Azure do; Gemini has its own).
+    public var speaksOpenAI: Bool {
+        self != .gemini
     }
 }
 
@@ -102,6 +120,14 @@ public enum LiveVoiceEvent: Sendable, Equatable {
     case goingAway
     case failure(String)
     case closed(String)
+}
+
+/// The kind of microphone, for OpenAI's noise filter (plan-087).
+public enum LiveVoiceNoiseReduction: String, Sendable, Equatable {
+    /// Close to the mouth: headphones.
+    case nearField = "near_field"
+    /// At a distance: a phone's or a laptop's own microphone.
+    case farField = "far_field"
 }
 
 /// What each model's messages look like. Pure: tested against messages the
@@ -199,8 +225,33 @@ enum LiveVoiceWire {
         return components.url!
     }
 
-    static func openAISetup(instruction: String, tools: [LiveVoiceTool], transcriptionModel: String) -> String {
+    /// Azure (Microsoft Foundry), the GA API: `wss://<host>/openai/v1/realtime?model=<deployment>`.
+    /// `endpoint`: the resource's address as Azure shows it (https://<name>.openai.azure.com);
+    /// a path after the host is dropped. Throws on an address that is not one.
+    static func azureURL(endpoint: String, deployment: String) throws -> URL {
+        let given = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parts = URLComponents(string: given), let scheme = parts.scheme?.lowercased(), ["https", "wss"].contains(scheme), let host = parts.host, !host.isEmpty else {
+            throw VideoDigestError.configuration("The Azure endpoint must be the resource's address, such as https://name.openai.azure.com, not “\(given)”.")
+        }
+        var components = URLComponents()
+        components.scheme = "wss"
+        components.host = host
+        components.port = parts.port
+        components.path = "/openai/v1/realtime"
+        components.queryItems = [URLQueryItem(name: "model", value: deployment)]
+        guard let url = components.url else {
+            throw VideoDigestError.configuration("The Azure endpoint “\(given)” cannot be used.")
+        }
+        return url
+    }
+
+    static func openAISetup(instruction: String, tools: [LiveVoiceTool], transcriptionModel: String, noiseReduction: LiveVoiceNoiseReduction? = nil) -> String {
         let format: [String: Any] = ["type": "audio/pcm", "rate": LiveVoice.sampleRate]
+        var input: [String: Any] = ["format": format, "turn_detection": ["type": "semantic_vad"], "transcription": ["model": transcriptionModel]]
+        if let noiseReduction {
+            // Filters the microphone before the service's voice detection (fewer false starts).
+            input["noise_reduction"] = ["type": noiseReduction.rawValue]
+        }
         let session: [String: Any] = [
             "type": "realtime",
             "output_modalities": ["audio"],
@@ -208,7 +259,7 @@ enum LiveVoiceWire {
             "tools": tools.map { ["type": "function", "name": $0.name, "description": $0.description, "parameters": $0.schema] as [String: Any] },
             "tool_choice": "auto",
             "audio": [
-                "input": ["format": format, "turn_detection": ["type": "semantic_vad"], "transcription": ["model": transcriptionModel]],
+                "input": input,
                 "output": ["format": format]
             ]
         ]
@@ -279,18 +330,24 @@ public final class LiveVoiceSession: @unchecked Sendable {
         public var provider: LiveVoiceProvider
         public var model: String
         public var apiKey: String
-        /// OpenAI: the model that writes down what the user said.
+        /// OpenAI: the model that writes down what the user said (Azure: its deployment).
         public var transcriptionModel: String?
+        /// Azure: the resource's address (`model` is then the deployment's name).
+        public var endpoint: String?
         public var instruction: String
         public var tools: [LiveVoiceTool]
         /// Gemini: continues an earlier connection's conversation.
         public var resumeHandle: String?
+        /// OpenAI: the service's noise filter for this kind of microphone (none when nil).
+        public var noiseReduction: LiveVoiceNoiseReduction?
 
-        public init(provider: LiveVoiceProvider, model: String, apiKey: String, transcriptionModel: String?, instruction: String, tools: [LiveVoiceTool], resumeHandle: String? = nil) {
+        public init(provider: LiveVoiceProvider, model: String, apiKey: String, transcriptionModel: String?, endpoint: String? = nil, instruction: String, tools: [LiveVoiceTool], resumeHandle: String? = nil, noiseReduction: LiveVoiceNoiseReduction? = nil) {
+            self.noiseReduction = noiseReduction
             self.provider = provider
             self.model = model
             self.apiKey = apiKey
             self.transcriptionModel = transcriptionModel
+            self.endpoint = endpoint
             self.instruction = instruction
             self.tools = tools
             self.resumeHandle = resumeHandle
@@ -299,6 +356,8 @@ public final class LiveVoiceSession: @unchecked Sendable {
 
     private let configuration: Configuration
     private let task: URLSessionWebSocketTask
+    /// Why the connection cannot be made (a wrong address): said instead of connecting.
+    private let unusable: String?
     private let outgoing: AsyncStream<String>.Continuation
     private let outgoingStream: AsyncStream<String>
     private let lock = NSLock()
@@ -308,6 +367,7 @@ public final class LiveVoiceSession: @unchecked Sendable {
     public init(_ configuration: Configuration, urlSession: URLSession = .shared) {
         self.configuration = configuration
         var request: URLRequest
+        var unusable: String?
         switch configuration.provider {
         case .gemini:
             request = URLRequest(url: LiveVoiceWire.geminiURL)
@@ -315,7 +375,16 @@ public final class LiveVoiceSession: @unchecked Sendable {
         case .openai:
             request = URLRequest(url: LiveVoiceWire.openAIURL(model: configuration.model))
             request.setValue("Bearer " + configuration.apiKey, forHTTPHeaderField: "Authorization")
+        case .azure:
+            do {
+                request = URLRequest(url: try LiveVoiceWire.azureURL(endpoint: configuration.endpoint ?? "", deployment: configuration.model))
+            } catch {
+                request = URLRequest(url: URL(string: "wss://invalid.invalid")!)
+                unusable = error.localizedDescription
+            }
+            request.setValue(configuration.apiKey, forHTTPHeaderField: "api-key")
         }
+        self.unusable = unusable
         task = urlSession.webSocketTask(with: request)
         // An answer's audio comes in pieces well under this; the default (1 MB) is close.
         task.maximumMessageSize = 16 * 1024 * 1024
@@ -325,12 +394,19 @@ public final class LiveVoiceSession: @unchecked Sendable {
     /// Connects and gives the events. Audio sent before `.ready` is dropped.
     public func events() -> AsyncStream<LiveVoiceEvent> {
         let (stream, continuation) = AsyncStream<LiveVoiceEvent>.makeStream()
+        if let unusable {
+            lock.withLock { closed = true }
+            outgoing.finish()
+            continuation.yield(.closed(unusable))
+            continuation.finish()
+            return stream
+        }
         task.resume()
         switch configuration.provider {
         case .gemini:
             outgoing.yield(LiveVoiceWire.geminiSetup(model: configuration.model, instruction: configuration.instruction, tools: configuration.tools, resumeHandle: configuration.resumeHandle))
-        case .openai:
-            outgoing.yield(LiveVoiceWire.openAISetup(instruction: configuration.instruction, tools: configuration.tools, transcriptionModel: configuration.transcriptionModel ?? ""))
+        case .openai, .azure:
+            outgoing.yield(LiveVoiceWire.openAISetup(instruction: configuration.instruction, tools: configuration.tools, transcriptionModel: configuration.transcriptionModel ?? "", noiseReduction: configuration.noiseReduction))
         }
         let task = self.task
         let outgoingStream = self.outgoingStream
@@ -354,7 +430,7 @@ public final class LiveVoiceSession: @unchecked Sendable {
                     case .data(let bytes): data = bytes
                     @unknown default: continue
                     }
-                    let events = configuration.provider == .gemini ? LiveVoiceWire.geminiEvents(data) : LiveVoiceWire.openAIEvents(data)
+                    let events = configuration.provider.speaksOpenAI ? LiveVoiceWire.openAIEvents(data) : LiveVoiceWire.geminiEvents(data)
                     for event in events {
                         if event == .ready {
                             lock.withLock { ready = true }
@@ -365,7 +441,7 @@ public final class LiveVoiceSession: @unchecked Sendable {
                     let wasClosed = lock.withLock { closed }
                     if !wasClosed {
                         let text = task.closeReason.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-                        reason = text.isEmpty ? error.localizedDescription : text
+                        reason = text.isEmpty ? Self.refused(task.response as? HTTPURLResponse, provider: configuration.provider) ?? error.localizedDescription : text
                     }
                     break
                 }
@@ -378,19 +454,33 @@ public final class LiveVoiceSession: @unchecked Sendable {
         return stream
     }
 
+    /// The service turned the connection down: what its answer means.
+    static func refused(_ response: HTTPURLResponse?, provider: LiveVoiceProvider) -> String? {
+        guard let status = response?.statusCode, status >= 400 else {
+            return nil
+        }
+        switch status {
+        case 401, 403: return "\(provider.title) refused the key (HTTP \(status))."
+        case 404: return provider == .azure
+            ? "Azure found no realtime deployment of that name at that endpoint (HTTP 404)."
+            : "\(provider.title) does not know that model (HTTP 404)."
+        default: return "\(provider.title) refused the connection (HTTP \(status))."
+        }
+    }
+
     /// Microphone audio (PCM16 mono at `LiveVoice.sampleRate`).
     public func send(audio pcm: Data) {
         guard lock.withLock({ ready && !closed }), !pcm.isEmpty else {
             return
         }
-        outgoing.yield(configuration.provider == .gemini ? LiveVoiceWire.geminiAudio(pcm) : LiveVoiceWire.openAIAudio(pcm))
+        outgoing.yield(configuration.provider.speaksOpenAI ? LiveVoiceWire.openAIAudio(pcm) : LiveVoiceWire.geminiAudio(pcm))
     }
 
     public func send(toolResults results: [(call: LiveVoiceToolCall, output: String)]) {
         switch configuration.provider {
         case .gemini:
             outgoing.yield(LiveVoiceWire.geminiToolResults(results))
-        case .openai:
+        case .openai, .azure:
             LiveVoiceWire.openAIToolResults(results).forEach { outgoing.yield($0) }
         }
     }
@@ -398,7 +488,7 @@ public final class LiveVoiceSession: @unchecked Sendable {
     /// OpenAI over a WebSocket: the app plays the audio, so it says how much
     /// of an interrupted answer was heard. Nothing to do for Gemini.
     public func interrupted(item: String, playedMilliseconds: Int) {
-        guard configuration.provider == .openai else {
+        guard configuration.provider.speaksOpenAI else {
             return
         }
         outgoing.yield(LiveVoiceWire.openAITruncate(item: item, playedMilliseconds: playedMilliseconds))
