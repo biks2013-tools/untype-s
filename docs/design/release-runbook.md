@@ -89,6 +89,8 @@ scripts/package-macos-app.sh \
   --dmg
 ```
 
+If `codesign` answers that the identity is **ambiguous** (two certificates of that name, e.g. one in the login keychain and one in the System keychain), pass the certificate's SHA-1 instead of its name, the one earlier builds were signed with (`security find-identity -v -p codesigning`; the installed app's: `codesign -d --extract-certificates=/tmp/c /Applications/untype.app && shasum -a 1 /tmp/c0`). Since 2026-11-30 that is `2C7D6068C232BA74073D56085DDBB04E5F14DF30`.
+
 Expect 5–10 minutes: the build takes about a minute, the tests seconds, and each notarization submission usually 2–5 minutes (the script prints `Current status: In Progress...` while waiting).
 
 The output must contain, in this order:
