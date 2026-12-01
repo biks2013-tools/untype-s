@@ -458,6 +458,9 @@ The source project has unit tests but no live provider or UI automation harness.
 
 ## Completed Items
 
+### 2026-12-01 - The ' + \ chord did nothing after a Hammerspoon restart
+Pressing `'` and `\` together no longer started a dictation, while untype itself was running with the hotkey enabled on F16. Cause: `~/.hammerspoon/untype-ptt.lua` was a link into the repository folder, the folder had been moved, and Hammerspoon could not load the module at its next start (`require("untype-ptt")` failed in the Hammerspoon console). Fix: the module is installed in `~/.hammerspoon` as a copy, so it does not depend on the repository's location; the install step in `docs/design/configuration-guide.md` ("Two-key chord through Hammerspoon") uses `cp`. Checked: the module loads on a Hammerspoon reload, its key listener is active, an F16 tap posted to untype starts a hands-free turn and Esc discards it, and the physical chord was confirmed working on the device.
+
 ### 2026-11-24 - Live typing lost most characters in the Sandbox Connect terminal
 Dictating "Hello, how are you?" into the Sandbox Connect terminal (Tauri web view, xterm.js) left "Ho   o?". Cause: `LiveKeyboardPoster` put up to 20 UTF-16 units of text in one key event; xterm.js takes a single character from the key press (`String.fromCharCode(charCode)`) and then ignores the `input` event that holds the whole string, so only the first character of every event reached the shell, while untype recorded the whole text as typed (`focused_input.method=live-typed`, `ok=true`). Solution: `LiveKeyboardPoster.unicodeKeystrokes` posts one character per key event, like the regular `unicode-events` delivery in `FocusedInputHelper`. Test: `liveKeystrokesCarryOneWholeCharacterEach`.
 

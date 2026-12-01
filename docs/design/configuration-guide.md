@@ -66,12 +66,12 @@ Every way runs the same pipeline after the recording ends: refinement, translati
 
 - **How it works:** while both keys are down, the module holds F16 down for the untype process; when they come up, it releases F16. untype tells a tap from a hold and catches Enter and Esc, so a tap of the chord starts a hands-free turn and a second tap finishes it (type only). F16 is posted straight to untype, because posted the ordinary way it would reach only the app in front.
 - **Requirements:** [Hammerspoon](https://www.hammerspoon.org) with Accessibility granted, and untype's hotkey set to plain `F16`.
-- **Install:** link the module into Hammerspoon's folder and load it from `~/.hammerspoon/init.lua`, then reload Hammerspoon:
+- **Install:** copy the module into Hammerspoon's folder and load it from `~/.hammerspoon/init.lua`, then reload Hammerspoon:
   ```sh
-  ln -s "$PWD/integrations/hammerspoon/untype-ptt.lua" ~/.hammerspoon/untype-ptt.lua
+  cp "$PWD/integrations/hammerspoon/untype-ptt.lua" ~/.hammerspoon/untype-ptt.lua
   echo 'require("untype-ptt")' >> ~/.hammerspoon/init.lua
   ```
-  The link keeps one copy, so a change to the module in the repository takes effect on the next Hammerspoon reload.
+  The module is a copy, not a link, so the chord does not depend on where the repository folder lives: a link stops resolving when the folder is moved or renamed, and the chord then goes dead at the next Hammerspoon restart. After a change to the module in the repository, run the `cp` line again and reload Hammerspoon.
 - **Settings in the module:** `QUOTE_KEY` / `BACKSLASH_KEY` (the two key codes), `CHORD_SECONDS` (0.07: the second key must follow the first within this time to count as a chord), `KEY` / `KEY_CODE` (the hotkey sent to untype, `f16` / 106), `BUNDLE_ID` (`com.local.untype`).
 - **Must stay in step with untype:** the module passes press and release through unchanged and keeps no tap logic of its own. A module that holds F16 down after a tap hides the release from untype, and then a tap never starts a hands-free turn.
 
