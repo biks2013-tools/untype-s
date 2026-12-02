@@ -80,6 +80,16 @@ public struct UntypeUISettings: Codable, Equatable, Sendable {
     /// Master switch of the experimental operators (`OperatorKey.experimental`).
     /// Off: they are not offered anywhere and are kept switched off.
     public var experimentalOperators: Bool = false
+    /// Push-to-talk connection to the speech provider. Soniox bills a
+    /// realtime stream for every second it is open, also when only silence
+    /// is sent, so a session kept warm all the time costs many times the
+    /// dictation itself. 0: connect on the press and close after the turn
+    /// (cheapest; the first ~0.7 s of a turn are buffered locally while the
+    /// stream connects). N > 0: keep the stream open N seconds after each
+    /// turn. `alwaysWarm` (-1): keep it open all the time (the old behaviour).
+    public var pushToTalkWarmSeconds: Int = 0
+    public static let alwaysWarm = -1
+    public static let pushToTalkWarmChoices = [0, 30, 120, UntypeUISettings.alwaysWarm]
     /// Meeting recording: transcript language, auto-stop, folder.
     public var meeting: MeetingPreferences = MeetingPreferences()
     /// Operator chips (letters, e.g. "R", "I") the idle overlay shows at
@@ -361,6 +371,9 @@ public struct UntypeUISettings: Codable, Equatable, Sendable {
         if let experimentalOperators = patch.experimentalOperators {
             next.experimentalOperators = experimentalOperators
         }
+        if let pushToTalkWarmSeconds = patch.pushToTalkWarmSeconds {
+            next.pushToTalkWarmSeconds = max(UntypeUISettings.alwaysWarm, pushToTalkWarmSeconds)
+        }
         if let handsFree = patch.handsFree {
             next.handsFree = handsFree
         }
@@ -502,6 +515,7 @@ public struct UntypeUISettingsPatch: Sendable, Equatable {
     /// true: forget `overlayPosition` (back to the default place).
     public var resetOverlayPosition: Bool?
     public var experimentalOperators: Bool?
+    public var pushToTalkWarmSeconds: Int?
     public var meeting: MeetingPreferences?
     public var handsFree: HandsFreePreferences?
     public var voiceFilter: VoiceFilterPreferences?
@@ -555,6 +569,7 @@ public struct UntypeUISettingsPatch: Sendable, Equatable {
         overlayPosition: UntypeOverlayPosition? = nil,
         resetOverlayPosition: Bool? = nil,
         experimentalOperators: Bool? = nil,
+        pushToTalkWarmSeconds: Int? = nil,
         meeting: MeetingPreferences? = nil,
         pinnedOperators: [String]? = nil,
         handsFree: HandsFreePreferences? = nil,
@@ -607,6 +622,7 @@ public struct UntypeUISettingsPatch: Sendable, Equatable {
         self.overlayPosition = overlayPosition
         self.resetOverlayPosition = resetOverlayPosition
         self.experimentalOperators = experimentalOperators
+        self.pushToTalkWarmSeconds = pushToTalkWarmSeconds
         self.meeting = meeting
         self.handsFree = handsFree
         self.voiceFilter = voiceFilter
@@ -883,6 +899,7 @@ public enum UntypeUISettingsStore {
             pushToAct: current.pushToAct,
             overlayPosition: current.overlayPosition,
             experimentalOperators: current.experimentalOperators,
+            pushToTalkWarmSeconds: current.pushToTalkWarmSeconds,
             meeting: current.meeting,
             pinnedOperators: current.pinnedOperators,
             handsFree: current.handsFree,
@@ -963,6 +980,7 @@ private struct PersistedUISettings: Codable {
     let pushToAct: PushToActPreferences?
     let overlayPosition: UntypeOverlayPosition?
     let experimentalOperators: Bool?
+    let pushToTalkWarmSeconds: Int?
     let meeting: MeetingPreferences?
     let handsFree: HandsFreePreferences?
     let voiceFilter: VoiceFilterPreferences?
@@ -1015,6 +1033,7 @@ private struct PersistedUISettings: Codable {
         case pushToAct
         case overlayPosition
         case experimentalOperators
+        case pushToTalkWarmSeconds
         case meeting
         case handsFree
         case voiceFilter
@@ -1068,6 +1087,7 @@ private struct PersistedUISettings: Codable {
         self.pushToAct = settings.pushToAct
         self.overlayPosition = settings.overlayPosition
         self.experimentalOperators = settings.experimentalOperators
+        self.pushToTalkWarmSeconds = settings.pushToTalkWarmSeconds
         self.meeting = settings.meeting
         self.handsFree = settings.handsFree
         self.voiceFilter = settings.voiceFilter
@@ -1124,6 +1144,7 @@ private struct PersistedUISettings: Codable {
                 pushToAct: pushToAct,
                 overlayPosition: overlayPosition,
                 experimentalOperators: experimentalOperators ?? defaults.experimentalOperators,
+                pushToTalkWarmSeconds: max(UntypeUISettings.alwaysWarm, pushToTalkWarmSeconds ?? defaults.pushToTalkWarmSeconds),
                 meeting: meeting ?? MeetingPreferences(),
                 pinnedOperators: pinnedOperators ?? [],
                 handsFree: handsFree ?? HandsFreePreferences(),

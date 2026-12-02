@@ -728,6 +728,18 @@ struct UntypeSettingsView: View {
         }
 
         Section {
+            Picker("Speech connection", selection: binding(\.pushToTalkWarmSeconds)) {
+                Text("Open on press (cheapest)").tag(0)
+                Text("Keep open 30 s after a turn").tag(30)
+                Text("Keep open 2 min after a turn").tag(120)
+                Text("Always open (costly)").tag(UntypeUISettings.alwaysWarm)
+            }
+            .disabled(sessionShapingDisabled)
+        } footer: {
+            caption("Soniox bills every second the connection is open, also while you are silent. Open on press connects when you press the hotkey and closes after the turn; the first moment of speech is kept while it connects (about 0.7 s), so the text only appears a little later. Always open starts instantly but costs for the whole time untype runs.")
+        }
+
+        Section {
             Toggle("Quick Close", isOn: binding(\.quickClose))
                 .disabled(sessionShapingDisabled)
         } footer: {
@@ -1402,6 +1414,8 @@ struct UntypeSettingsView: View {
             return UntypeUISettingsPatch(windowText: value as? Bool)
         case \UntypeUISettings.experimentalOperators:
             return UntypeUISettingsPatch(experimentalOperators: value as? Bool)
+        case \UntypeUISettings.pushToTalkWarmSeconds:
+            return UntypeUISettingsPatch(pushToTalkWarmSeconds: value as? Int)
         case \UntypeUISettings.voiceCommands:
             return UntypeUISettingsPatch(voiceCommands: value as? Bool)
         case \UntypeUISettings.hotkeyEnabled:

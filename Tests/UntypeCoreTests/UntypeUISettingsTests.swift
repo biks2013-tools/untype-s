@@ -538,3 +538,15 @@ private final class UITemporaryDirectory {
     #expect(loaded.balanceAlert.thresholdUsd == 7.5)
     #expect(loaded.balanceAlert.isOn)
 }
+
+
+@Test func pushToTalkConnectsOnThePressByDefaultAndKeepsTheWarmChoice() throws {
+    #expect(UntypeUISettings.default.pushToTalkWarmSeconds == 0)
+    let always = try UntypeUISettings.default.merged(UntypeUISettingsPatch(pushToTalkWarmSeconds: UntypeUISettings.alwaysWarm))
+    #expect(always.pushToTalkWarmSeconds == UntypeUISettings.alwaysWarm)
+    let window = try UntypeUISettings.default.merged(UntypeUISettingsPatch(pushToTalkWarmSeconds: 30))
+    #expect(window.pushToTalkWarmSeconds == 30)
+    // Nonsense below "always" is clamped.
+    let clamped = try UntypeUISettings.default.merged(UntypeUISettingsPatch(pushToTalkWarmSeconds: -9))
+    #expect(clamped.pushToTalkWarmSeconds == UntypeUISettings.alwaysWarm)
+}

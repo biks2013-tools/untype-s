@@ -109,6 +109,74 @@ private let runtimeMarkers = MarkerConfig(
     #expect(events[1]["raw_text"] as? String == "pending words")
 }
 
+@Test func sessionRuntimeSendsAudioCapturedWhileTheStreamConnectsInOrder() async throws {
+    let audio = MockAudioSource()
+    let transcriber = MockTranscriber()
+    transcriber.startDelayNanoseconds = 300_000_000
+    let controller = VoiceAgentProtocolController(
+        mode: .hybrid,
+        renderer: TranscriptRenderer(output: MemoryOutput(), mode: .append, isTTY: false),
+        writer: JsonlProtocolWriter(output: MemoryOutput()),
+        markers: runtimeMarkers,
+        initialOperators: OperatorState(refine: false, translate: false, clipboard: false, input: false),
+        translationPolicy: .opposite
+    )
+    let runtime = TranscriptionSessionRuntime(audioSource: audio, transcriber: transcriber, protocolController: controller)
+
+    let starting = Task { try await runtime.start() }
+    try await Task.sleep(nanoseconds: 100_000_000)
+    // The microphone is running, the stream is still connecting.
+    await audio.emitAudio(Data([0x01, 0x00]))
+    await audio.emitAudio(Data([0x02, 0x00]))
+    #expect(transcriber.pushedAudio.isEmpty)
+    try await starting.value
+    await audio.emitAudio(Data([0x03, 0x00]))
+    await runtime.stop(reason: "test")
+
+    #expect(transcriber.pushedAudio == [Data([0x01, 0x00]), Data([0x02, 0x00]), Data([0x03, 0x00])])
+}
+
+@Test func sessionRuntimeReleaseWhileTheStreamConnectsWaitsAndSubmits() async throws {
+    let audio = MockAudioSource()
+    let transcriber = MockTranscriber()
+    transcriber.startDelayNanoseconds = 300_000_000
+    transcriber.finalAfterCommit = "short turn"
+    let protocolOutput = MemoryOutput()
+    let controller = VoiceAgentProtocolController(
+        mode: .hybrid,
+        renderer: TranscriptRenderer(output: MemoryOutput(), mode: .append, isTTY: false),
+        writer: JsonlProtocolWriter(output: protocolOutput),
+        markers: runtimeMarkers,
+        initialOperators: OperatorState(refine: false, translate: false, clipboard: false, input: false),
+        translationPolicy: .opposite
+    )
+    let runtime = TranscriptionSessionRuntime(audioSource: audio, transcriber: transcriber, protocolController: controller)
+
+    let starting = Task { try await runtime.start() }
+    try await Task.sleep(nanoseconds: 100_000_000)
+    await audio.emitAudio(Data([0x01, 0x00]))
+    // Released before the stream is up.
+    await runtime.stop(reason: "ui-hotkey-release", submitPending: true)
+    try await starting.value
+
+    let events = try protocolEvents(protocolOutput.text)
+    #expect(transcriber.pushedAudio == [Data([0x01, 0x00])])
+    #expect(transcriber.commitCount >= 1)
+    #expect(eventTypes(events).contains("section.submitted"))
+    #expect(events.first { $0["type"] as? String == "section.submitted" }?["raw_text"] as? String == "short turn")
+}
+
+@Test func startupAudioBufferHoldsUntilTakenThenPassesThrough() {
+    let buffer = StartupAudioBuffer(maxBytes: 4)
+    #expect(buffer.holdIfBuffering(Data([1, 1])))
+    #expect(buffer.holdIfBuffering(Data([2, 2])))
+    #expect(buffer.holdIfBuffering(Data([3, 3])))
+    // Over the cap: the oldest audio goes.
+    #expect(buffer.takeOrStopBuffering() == [Data([2, 2]), Data([3, 3])])
+    #expect(buffer.takeOrStopBuffering() == nil)
+    #expect(!buffer.holdIfBuffering(Data([4, 4])))
+}
+
 @Test func sessionRuntimeCorrectsRecognisedTextWithTheDictionary() async throws {
     let audio = MockAudioSource()
     let transcriber = MockTranscriber()
@@ -828,7 +896,13 @@ private final class MockTranscriber: RuntimeTranscriber, @unchecked Sendable {
         self.handlers = handlers
     }
 
+    /// Simulates the provider stream taking this long to connect.
+    var startDelayNanoseconds: UInt64 = 0
+
     func start() async throws {
+        if startDelayNanoseconds > 0 {
+            try? await Task.sleep(nanoseconds: startDelayNanoseconds)
+        }
         started = true
     }
 

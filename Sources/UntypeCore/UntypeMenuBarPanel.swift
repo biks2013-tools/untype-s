@@ -121,7 +121,12 @@ struct UntypeMenuBarPanel: View {
         case "finalizing": return "FINALIZING"
         case "warm": return "READY"
         case "listening": return "LISTENING"
-        default: return model.isRunning ? "STARTING" : "IDLE"
+        default:
+            if model.isRunning {
+                return "STARTING"
+            }
+            // Push-to-talk connects on the press: ready without an open stream.
+            return model.settings.hotkeyEnabled ? "READY" : "IDLE"
         }
     }
 
@@ -130,7 +135,7 @@ struct UntypeMenuBarPanel: View {
         case "recording", "listening": return .recording
         case "finalizing": return .warn
         case "warm": return .ok
-        default: return .off
+        default: return !model.isRunning && model.settings.hotkeyEnabled ? .ok : .off
         }
     }
 

@@ -266,6 +266,13 @@ public final class TranscriptionSessionRuntime {
     private var lastAudioActivityCategory: AudioActivityCategory?
     private var lastAudioActivityEmittedAt = Date.distantPast
     private let finalTranscriptWaiter = FinalTranscriptWaiter()
+    /// Microphone audio captured before the provider stream is connected
+    /// (a push-to-talk turn that opens its stream on the press). Sent, in
+    /// order, as soon as the stream is up, so the first words are kept.
+    private let startupAudio = StartupAudioBuffer(maxBytes: 16_000 * 2 * 15)
+    /// How long a release made while the stream is still connecting waits
+    /// for it before the turn is given up.
+    private static let releaseWaitForStreamNanoseconds: UInt64 = 6_000_000_000
 
     public init(
         audioSource: RuntimeAudioSource,
@@ -341,6 +348,9 @@ public final class TranscriptionSessionRuntime {
                     do {
                         let gated = self.audioChunkForGate(pcm)
                         self.emitAudioActivity(raw: pcm, mutedByGate: gated.mutedByGate)
+                        guard !self.startupAudio.holdIfBuffering(gated.data) else {
+                            return
+                        }
                         try await self.transcriber.pushAudio(gated.data)
                     } catch {
                         self.record(error)
@@ -373,6 +383,10 @@ public final class TranscriptionSessionRuntime {
             if startupWasStopped {
                 await stop(reason: "startup-cancelled")
                 return
+            }
+            let buffered = try await flushStartupAudio()
+            if buffered > 0 {
+                diagnostic("[untype] sent \(buffered) bytes of audio captured while the stream was connecting", warning: false)
             }
             diagnostic("[untype] \(options.sttProviderLabel) realtime stream connected", warning: false)
             transition(to: .listening, reason: nil)
@@ -431,6 +445,20 @@ public final class TranscriptionSessionRuntime {
     ) async {
         guard !stopping, !stopped else {
             return
+        }
+        if submitPending, state == .starting || state == .initialized {
+            // Released while the stream is still connecting (it is opened
+            // on the press): the audio is buffered, so wait for the stream
+            // instead of dropping the turn.
+            submissionDiagnostic("[untype] push-to-talk release: waiting for the \(options.sttProviderLabel) stream to connect", warning: false)
+            let deadline = DispatchTime.now().uptimeNanoseconds + Self.releaseWaitForStreamNanoseconds
+            while state == .starting || state == .initialized, !stopping, !stopped,
+                  DispatchTime.now().uptimeNanoseconds < deadline {
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
+            guard !stopping, !stopped else {
+                return
+            }
         }
         if submitPending {
             let latencyTurn = reason == "ui-hotkey-release"
@@ -521,6 +549,20 @@ public final class TranscriptionSessionRuntime {
     private func transition(to next: TranscriptionSessionState, reason: String?) {
         state = next
         options.emit(.stateChanged(next, reason: reason))
+    }
+
+    /// Sends the audio held while the stream connected, then lets the
+    /// microphone stream straight through. Chunks that arrive during the
+    /// flush are held and sent in the next round, so the order is kept.
+    private func flushStartupAudio() async throws -> Int {
+        var sent = 0
+        while let chunks = startupAudio.takeOrStopBuffering() {
+            for chunk in chunks {
+                try await transcriber.pushAudio(chunk)
+                sent += chunk.count
+            }
+        }
+        return sent
     }
 
     private var startupWasStopped: Bool {
@@ -855,3 +897,49 @@ public final class TranscriptionSessionRuntime {
     }
 }
 #endif
+
+
+/// Audio held until the provider stream is connected. Thread-safe: the
+/// microphone callback and the startup task use it at the same time.
+final class StartupAudioBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var buffering = true
+    private var chunks: [Data] = []
+    private var bytes = 0
+    private let maxBytes: Int
+
+    init(maxBytes: Int) {
+        self.maxBytes = maxBytes
+    }
+
+    /// true: the chunk was held (the stream is not connected yet). The
+    /// oldest audio is dropped beyond `maxBytes`.
+    func holdIfBuffering(_ chunk: Data) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard buffering else {
+            return false
+        }
+        chunks.append(chunk)
+        bytes += chunk.count
+        while bytes > maxBytes, !chunks.isEmpty {
+            bytes -= chunks.removeFirst().count
+        }
+        return true
+    }
+
+    /// The held chunks (nil when there are none; buffering then stops and
+    /// later chunks go straight to the stream).
+    func takeOrStopBuffering() -> [Data]? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !chunks.isEmpty else {
+            buffering = false
+            return nil
+        }
+        let taken = chunks
+        chunks = []
+        bytes = 0
+        return taken
+    }
+}

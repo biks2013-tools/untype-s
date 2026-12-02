@@ -477,6 +477,9 @@ final class UntypeUIModel: ObservableObject {
         hotkeySessionControl?.waveform
     }
     private var warmSessionRecycleTask: Task<Void, Never>?
+    /// Settings → Push-to-talk → Connection with N > 0 seconds: the stream
+    /// stays warm until this moment after a turn (nil: no turn yet).
+    private var warmSessionKeepUntil: Date?
     private var restartWarmSessionAfterStop = false
     private var warmSessionRecycleInFlight = false
     /// The UI is stopping the runtime (release, warm recycle); a press now
@@ -1398,6 +1401,7 @@ final class UntypeUIModel: ObservableObject {
         dictionaryStatus = "Preparing…"
         appendEvent("diagnostic.info: [untype] dictionary: listening to a word")
         alignDictionary()
+        reconcileHotkeyWarmSession()
         Task { [weak self] in
             // The warm session must know the current dictionary first.
             var ready = false
@@ -1494,6 +1498,7 @@ final class UntypeUIModel: ObservableObject {
         voiceLearnStatus = "Preparing…"
         appendEvent("diagnostic.info: [untype] only my voice: learning your voice")
         alignVoiceFilter()
+        reconcileHotkeyWarmSession()
         Task { [weak self] in
             // The warm session restarts in learning mode first.
             var ready = false
@@ -1847,6 +1852,7 @@ final class UntypeUIModel: ObservableObject {
             }
         }
         appendEvent("diagnostic.info: [untype] push-to-talk discarded (\(source))")
+        noteHotkeyTurnEnded()
         restartWarmSessionAfterStop = settings.hotkeyEnabled
         stopSession(reason: "ui-hotkey-discard", submitPending: false)
         overlay?.showNotice("Discarded", seconds: 1)
@@ -2210,6 +2216,7 @@ final class UntypeUIModel: ObservableObject {
         captureState = "finalizing"
         hotkeySessionControl?.close()
         appendEvent("diagnostic.info: [untype] push-to-talk stopped (\(source))")
+        noteHotkeyTurnEnded()
         restartWarmSessionAfterStop = settings.hotkeyEnabled
         stopSession(reason: "ui-hotkey-release", submitPending: true, releaseMarker: releaseMarker)
         // The processing wave stays until the turn is delivered (the stop
@@ -2535,7 +2542,12 @@ final class UntypeUIModel: ObservableObject {
         submitPending: Bool,
         releaseMarker: ReleaseLatencyReleaseMarker? = nil
     ) {
-        sessionTask?.cancel()
+        // A turn released while its stream is still connecting (opened on
+        // the press) lets the startup finish: the runtime waits for it and
+        // submits the buffered audio. Cancelling would drop the turn.
+        if !(submitPending && runtime != nil) {
+            sessionTask?.cancel()
+        }
         guard let runtime else {
             resetStoppedSessionState(reason: reason)
             if restartWarmSessionAfterStop {
@@ -2635,6 +2647,12 @@ final class UntypeUIModel: ObservableObject {
         guard settings.hotkeyEnabled, runtime == nil, sessionOwner == nil else {
             return
         }
+        guard shouldKeepWarm() else {
+            // The stream is opened on the press: an idle open stream is
+            // billed by the provider as if it were dictation.
+            hotkeySessionControl = nil
+            return
+        }
         let control = HotkeySessionControl()
         control.close()
         hotkeySessionControl = control
@@ -2658,6 +2676,32 @@ final class UntypeUIModel: ObservableObject {
         stopSession(reason: restartAfterStop ? "ui-hotkey-warm-restart" : "ui-hotkey-warm-stop", submitPending: false)
     }
 
+    /// Whether an idle push-to-talk stream should be open now
+    /// (`UntypeUISettings.pushToTalkWarmSeconds`).
+    private func shouldKeepWarm(now: Date = Date()) -> Bool {
+        let seconds = settings.pushToTalkWarmSeconds
+        if seconds == UntypeUISettings.alwaysWarm || warmSessionNeededByTool {
+            return true
+        }
+        guard seconds > 0, let until = warmSessionKeepUntil else {
+            return false
+        }
+        return until > now
+    }
+
+    /// Teach (dictionary) and Learn (only my voice) start from a warm
+    /// session built for them, whatever the connection setting.
+    private var warmSessionNeededByTool: Bool {
+        dictionaryTeaching != nil || voiceLearnPending
+    }
+
+    /// A push-to-talk turn ended: with a keep-warm window the next turn
+    /// within it starts on an open stream.
+    private func noteHotkeyTurnEnded() {
+        let seconds = settings.pushToTalkWarmSeconds
+        warmSessionKeepUntil = seconds > 0 ? Date().addingTimeInterval(TimeInterval(seconds)) : nil
+    }
+
     private func scheduleWarmSessionRecycle() {
         clearWarmSessionRecycleTimer()
         guard settings.hotkeyEnabled,
@@ -2668,7 +2712,15 @@ final class UntypeUIModel: ObservableObject {
         else {
             return
         }
-        let delay = warmSessionRecycleNanoseconds
+        // Always warm: renew the stream every 5 minutes. A keep-warm window:
+        // close it when the window ends.
+        var delay = warmSessionRecycleNanoseconds
+        if warmSessionNeededByTool {
+            delay = 30 * 1_000_000_000
+        } else if settings.pushToTalkWarmSeconds != UntypeUISettings.alwaysWarm {
+            let remaining = warmSessionKeepUntil.map { $0.timeIntervalSinceNow } ?? 0
+            delay = UInt64(max(0.05, remaining) * 1_000_000_000)
+        }
         warmSessionRecycleTask = Task.detached { [weak self] in
             // A cancelled timer must not recycle: `try?` swallows the
             // cancellation, which used to recycle at once and stop the same
@@ -2699,8 +2751,13 @@ final class UntypeUIModel: ObservableObject {
         }
         warmSessionRecycleInFlight = true
         warmSessionRewarmAttempts = 0
-        appendEvent("diagnostic.info: [untype] recycling warm push-to-talk session")
-        stopHotkeyWarmSession(restartAfterStop: true)
+        if shouldKeepWarm() {
+            appendEvent("diagnostic.info: [untype] recycling warm push-to-talk session")
+            stopHotkeyWarmSession(restartAfterStop: true)
+        } else {
+            appendEvent("diagnostic.info: [untype] closing idle push-to-talk stream (the next press connects)")
+            stopHotkeyWarmSession(restartAfterStop: false)
+        }
         warmSessionRecycleInFlight = false
     }
 
