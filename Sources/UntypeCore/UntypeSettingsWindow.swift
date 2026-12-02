@@ -732,6 +732,7 @@ struct UntypeSettingsView: View {
                 Text("Open on press (cheapest)").tag(0)
                 Text("Keep open 30 s after a turn").tag(30)
                 Text("Keep open 2 min after a turn").tag(120)
+                Text("Keep open 5 min after a turn").tag(300)
                 Text("Always open (costly)").tag(UntypeUISettings.alwaysWarm)
             }
             .disabled(sessionShapingDisabled)

@@ -89,7 +89,7 @@ public struct UntypeUISettings: Codable, Equatable, Sendable {
     /// turn. `alwaysWarm` (-1): keep it open all the time (the old behaviour).
     public var pushToTalkWarmSeconds: Int = 0
     public static let alwaysWarm = -1
-    public static let pushToTalkWarmChoices = [0, 30, 120, UntypeUISettings.alwaysWarm]
+    public static let pushToTalkWarmChoices = [0, 30, 120, 300, UntypeUISettings.alwaysWarm]
     /// Meeting recording: transcript language, auto-stop, folder.
     public var meeting: MeetingPreferences = MeetingPreferences()
     /// Operator chips (letters, e.g. "R", "I") the idle overlay shows at
