@@ -1,6 +1,6 @@
 # Plan 092: split `UntypeCore` into a shared core and a Mac module
 
-**Date:** 2026-12-04. **Status:** phase 1 (steps 2–4) done in the working tree on 2026-12-04, not committed; build, 695 tests and the iOS simulator build pass; push-to-talk not yet checked in the app; phase 2 (steps 5–11) not started.
+**Date:** 2026-12-04. **Status:** phase 1 committed (6de1614); phase 2 done in the working tree on 2026-12-04, not committed; build, 695 tests, the iOS simulator build and a release build pass; push-to-talk and focused-input delivery not yet checked in the app.
 
 ## Request
 
@@ -65,6 +65,18 @@ Steps 2–4 can be committed on their own before step 5: they change no behaviou
 - Checked: in a scratch copy `UntypeCore` builds for macOS with no error other than the 38 SwiftUI macro errors of this machine (Command Line Tools only).
 - Checked 2026-12-04 with Xcode 27.2: `swift build` complete with no error; `swift test` 695 of 695 passed; the iOS app builds for the simulator (`xcodebuild … -destination 'generic/platform=iOS Simulator'`, signing off, with the Xcode project generated the same day).
 - **Not checked:** a device build of the iOS app; a local build of the Mac app (`scripts/install-local-build.sh`) with one push-to-talk release into a focused text field and `focused_input.ok=true` in `~/.tool-agents/untype/release-latency.jsonl`.
+
+## Phase 2 as done (2026-12-04)
+
+- `Sources/UntypeMac`: 47 files. 46 came from `UntypeCore` with only the `#if os(macOS)` / `#endif` lines removed and `import UntypeCore` added (each compared with the committed version); `LiveVoiceReferenceTimeline.swift` moved whole, because only the Mac's audio uses it. `Sources/UntypeCore` keeps 60 files.
+- **Changed from step 6:** `FinalTranscriptWaiter` and `AudioActivityCategory` were not made public. Only the runtime uses them, so they went back into `TranscriptionSessionRuntime.swift` as `private`, as they were before phase 1.
+- Six members of `UntypeCore` became `public` because Mac code reads them: `LLMSlot.label`, `LLMFailureCause.tag`, `ProviderAccountAlert.causePhrase(_:llm:)`, `WebSearchSettings.load(_:missing:)`, `VoiceSample.lead`, `VoiceSample.leadMs`.
+- `Package.swift`: target `UntypeMac` (with `UntypeAEC` and the `c++` linker setting, both removed from `UntypeCore`), test target `UntypeMacTests`; the two executables import both modules.
+- Tests: 42 files in `Tests/UntypeMacTests` (468 tests), 24 in `Tests/UntypeCoreTests` (227 tests); no shared helper target was needed.
+- Checked with Xcode 27.2: `swift build`; `swift test` 695 of 695; `swift build -c release`; the iOS app for the simulator with no change in `ios/`.
+- Documents: `README.md`, `docs/design/project-design.md` ("Modules as built"), `docs/tools/aec-eval.md`. Older plans, scans and reference documents still name the old paths and are left as written.
+- **Not checked:** `scripts/install-local-build.sh` and `scripts/package-macos-app.sh` were not run (they need the signing certificates and the Mac where untype runs); push-to-talk and `focused_input.ok=true`; a device build of the iOS app.
+- **Built 2026-12-04:** `swift test` again 695 of 695 (468 + 227); Mac build 107 packaged with the Developer ID leaf `2C7D…DF30` and the `untype-notary` profile (Gatekeeper: Notarized Developer ID), installed in `/Applications` (build 106 kept in `.build/deploy/untype.app.previous`); iPhone build 30 built for the device and installed. Checked the same evening: three push-to-talk releases on build 107 (21:00 UTC, after the launch at 20:46 UTC) all with `focused_input.ok=true` (322–1,230 ms); on iPhone build 30 a conversation through Azure `gpt-realtime-2.1` (transcription deployment `whisper`) with 14 spoken turns, all transcribed, and tool calls. The user reports that everything works.
 
 ## Push-to-talk and focused-input delivery
 

@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import UntypeCore
+import UntypeMac
 
 @main
 struct UntypeExecutable {

@@ -13,7 +13,7 @@ public enum LLMSlot: String, Sendable, Equatable, CaseIterable {
     /// The second alternative, offered in the Push-to-Act pop-up.
     case alternative2
 
-    var label: String {
+    public var label: String {
         switch self {
         case .primary: return "primary language model"
         case .alternative: return "alternative language model"
@@ -169,7 +169,7 @@ public enum LLMFailureCause: Sendable, Equatable, Hashable {
         }
     }
 
-    var tag: String {
+    public var tag: String {
         switch self {
         case .keyRejected: return "key_rejected"
         case .modelNotFound: return "model_not_found"

@@ -23,68 +23,6 @@ public struct AudioSourceEventHandlers {
     }
 }
 
-actor FinalTranscriptWaiter {
-    private var generation = 0
-    private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
-
-    func currentGeneration() -> Int {
-        generation
-    }
-
-    func noteFinal() {
-        generation += 1
-        let continuations = Array(waiters.values)
-        waiters.removeAll()
-        for continuation in continuations {
-            continuation.resume()
-        }
-    }
-
-    func waitForNext(after previousGeneration: Int, timeoutNanoseconds: UInt64) async -> Bool {
-        if generation > previousGeneration {
-            return true
-        }
-        guard timeoutNanoseconds > 0 else {
-            return false
-        }
-
-        let id = UUID()
-        return await withTaskGroup(of: Bool.self) { group in
-            group.addTask { [weak self] in
-                guard let self else {
-                    return false
-                }
-                await self.wait(id: id, after: previousGeneration)
-                return true
-            }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: timeoutNanoseconds)
-                return false
-            }
-
-            let result = await group.next() ?? false
-            removeWaiter(id)
-            group.cancelAll()
-            return result
-        }
-    }
-
-    private func wait(id: UUID, after previousGeneration: Int) async {
-        if generation > previousGeneration {
-            return
-        }
-        await withCheckedContinuation { continuation in
-            waiters[id] = continuation
-        }
-    }
-
-    private func removeWaiter(_ id: UUID) {
-        if let continuation = waiters.removeValue(forKey: id) {
-            continuation.resume()
-        }
-    }
-}
-
 public protocol RuntimeAudioSource: AnyObject {
     func start(handlers: AudioSourceEventHandlers) async throws
     func stop() async throws
@@ -159,10 +97,4 @@ public struct AudioActivitySnapshot: Sendable, Equatable {
         self.byteCount = byteCount
         self.mutedByGate = mutedByGate
     }
-}
-
-enum AudioActivityCategory: Sendable, Equatable {
-    case active
-    case silent
-    case muted
 }

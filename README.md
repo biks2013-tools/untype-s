@@ -39,7 +39,7 @@ swift build -c release
 swift test
 ```
 
-Unit tests live under `Tests/UntypeCoreTests/`. Manual smoke tests for live microphone, provider, and macOS-permission checks live under `test_scripts/`.
+Unit tests live under `Tests/UntypeCoreTests/` (shared code) and `Tests/UntypeMacTests/` (the Mac app). Manual smoke tests for live microphone, provider, and macOS-permission checks live under `test_scripts/`.
 
 ## Install (end users)
 
@@ -77,9 +77,12 @@ Missing required values raise typed errors — the project does NOT substitute f
 ```
 Sources/
   untype/         Thin executable entry point
-  UntypeCore/    Config resolver, renderer, protocol runtime, providers
+  UntypeCore/    Code for both apps: config resolver, providers, model calls, meeting and video formats
+  UntypeMac/     The Mac app: UI, hotkey, protocol runtime, focused-input delivery, meeting recording
 Tests/
   UntypeCoreTests/
+  UntypeMacTests/
+ios/              The iPhone and iPad app (uses UntypeCore only)
 docs/
   design/         Plans, project design, functional requirements
   reference/      Refined request, investigations, codebase scans

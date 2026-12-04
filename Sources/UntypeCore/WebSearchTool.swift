@@ -31,7 +31,7 @@ public struct WebSearchSettings: Sendable, Equatable {
     }
 
     /// The three numbers from the environment; `missing` gets the keys that are not set.
-    static func load(_ environment: [String: String], missing: inout [String]) throws -> WebSearchSettings? {
+    public static func load(_ environment: [String: String], missing: inout [String]) throws -> WebSearchSettings? {
         var numbers: [Int] = []
         for key in [resultsKey, contentsKey, charactersKey] {
             guard let raw = environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {

@@ -99,6 +99,23 @@ Planned module boundaries:
 
 Initial implementation may combine some modules while the skeleton stabilizes, but the public boundaries above are the target decomposition for autonomous implementation work.
 
+### Modules as built (plan-092, 2026-12-04)
+
+The package has two library modules, and the list of planned modules above was not built.
+
+| Module | Folder | Contents | Platforms |
+|---|---|---|---|
+| `UntypeCore` | `Sources/UntypeCore` | what both apps use: configuration, speech providers, model calls, the dictionary, prompts, the meeting transcript and file names, the video digest and the video agent | macOS, iOS |
+| `UntypeMac` | `Sources/UntypeMac` | the Mac app: `UntypeCommand`, the native UI, the hotkey, `TranscriptionSessionRuntime`, `VoiceAgentProtocolController`, focused-input delivery, meeting recording and echo cancellation (`UntypeAEC`), the updater | macOS |
+
+The executables `untype` and `untype-input-helper` import both. The iPhone and iPad app (`ios/`) depends on the product `UntypeCore` alone, so it cannot name a type of the Mac app. Tests: `UntypeCoreTests` for the shared code, `UntypeMacTests` (which sees both modules) for the Mac app.
+
+Rules:
+- Code that both apps use goes in `UntypeCore`; it does not import AppKit and does not name a type of `UntypeMac`. The compiler enforces the second.
+- Code for the Mac alone goes in `UntypeMac`, with no `#if os(macOS)` around it.
+- A declaration of `UntypeCore` that the Mac code needs is made `public` on purpose; product code does not use `@testable import`.
+- A new test goes to `UntypeMacTests` when it names anything of `UntypeMac`, otherwise to `UntypeCoreTests`.
+
 ## Design Decisions
 - SwiftPM-first architecture follows the investigation recommendation in `docs/reference/investigation-swift-drop-in-replacement.md`.
 - CLI/protocol/provider parity is the first implementation milestone, but the project is not considered a final drop-in replacement until `untype ui` parity is complete.

@@ -40,12 +40,12 @@ public struct VoiceSample: Equatable, Sendable {
     }
 
     /// The sample followed by the silence, as sent to the provider.
-    var lead: Data {
+    public var lead: Data {
         pcm + Data(count: sampleRate * Self.trailingSilenceMs / 1000 * 2)
     }
 
     /// Stream time at which the user's own audio starts.
-    var leadMs: Int {
+    public var leadMs: Int {
         lead.count / 2 * 1000 / max(1, sampleRate)
     }
 }

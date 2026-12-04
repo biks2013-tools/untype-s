@@ -17,15 +17,20 @@ let package = Package(
     targets: [
         .executableTarget(
             name: "untype",
-            dependencies: ["UntypeCore"]
+            dependencies: ["UntypeCore", "UntypeMac"]
         ),
         .executableTarget(
             name: "untype-input-helper",
-            dependencies: ["UntypeCore"]
+            dependencies: ["UntypeCore", "UntypeMac"]
         ),
         .target(
-            name: "UntypeCore",
-            dependencies: [.target(name: "UntypeAEC", condition: .when(platforms: [.macOS]))],
+            name: "UntypeCore"
+        ),
+        // The Mac app: everything that needs macOS (plan-092). The iPhone
+        // app does not see this module.
+        .target(
+            name: "UntypeMac",
+            dependencies: ["UntypeCore", "UntypeAEC"],
             linkerSettings: [.linkedLibrary("c++")]
         ),
         // WebRTC's echo canceller behind a C interface; rebuilt with
@@ -37,6 +42,10 @@ let package = Package(
         .testTarget(
             name: "UntypeCoreTests",
             dependencies: ["UntypeCore"]
+        ),
+        .testTarget(
+            name: "UntypeMacTests",
+            dependencies: ["UntypeCore", "UntypeMac"]
         )
     ]
 )

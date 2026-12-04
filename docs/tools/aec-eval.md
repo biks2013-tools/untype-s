@@ -20,7 +20,7 @@ What it does:
 
 1. Decodes both sides to 16 kHz mono WAV (ffmpeg).
 2. Measures how late the system audio is in the files, by correlating the microphone with it in 20 s windows (median). Recordings made before plan-072 step 2 placed the system audio by arrival and can be seconds late (`recording-2026-11-19-16-11`: 1.955 s); later ones are in step (0).
-3. Runs the microphone through the app's `MeetingEchoAligner` with WebRTC's canceller, with both streams arriving as they would have live (the test `meetingEchoReplay` in `Tests/UntypeCoreTests/MeetingEchoReplayTests.swift`, which runs only when `UNTYPE_AEC_REPLAY` is set). Output: `<stem>.untype-aec.wav`, in step with the microphone's file. Prints what the canceller counted (frames, frames without the call's audio, hold).
+3. Runs the microphone through the app's `MeetingEchoAligner` with WebRTC's canceller, with both streams arriving as they would have live (the test `meetingEchoReplay` in `Tests/UntypeMacTests/MeetingEchoReplayTests.swift`, which runs only when `UNTYPE_AEC_REPLAY` is set). Output: `<stem>.untype-aec.wav`, in step with the microphone's file. Prints what the canceller counted (frames, frames without the call's audio, hold).
 4. Prints the microphone's level before and after while the call talks and while it is silent, and the change to the user alone.
 5. Unless `--no-transcribe`: transcribes the original and the cleaned microphone with `test_scripts/voice-filter/probe.ts` (Soniox realtime with the user's key; the audio is sent to Soniox again) and counts the words also said by the call within 6 s (from `segments.jsonl`). Writes the cleaned microphone's words to `cleaned-words.txt` for reading.
 

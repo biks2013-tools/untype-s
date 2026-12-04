@@ -165,7 +165,7 @@ extension ProviderAccountAlert {
 
     /// The cause in a few words: the overlay's second line and the result
     /// of Check in Settings.
-    static func causePhrase(_ cause: LLMFailureCause, llm: LLMIdentity?) -> String {
+    public static func causePhrase(_ cause: LLMFailureCause, llm: LLMIdentity?) -> String {
         let provider = llm?.provider.displayName ?? "Language model"
         switch cause {
         case .keyRejected(let status):

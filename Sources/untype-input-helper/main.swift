@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import UntypeCore
+import UntypeMac
 
 let inputData = FileHandle.standardInput.readDataToEndOfFile()
 let run = FocusedInputHelperMain.run(
