@@ -440,4 +440,16 @@ final class MeetingAudioRecorder: @unchecked Sendable {
         }
     }
 }
+
+extension MeetingFileNames {
+    /// The audio files a recording with `audio` writes.
+    public func audioFiles(_ audio: MeetingAudioSettings) -> [String] {
+        switch audio.sources {
+        case .none: return []
+        case .microphone: return [microphoneAudio]
+        case .system: return [systemAudio]
+        case .both: return audio.isMixed ? [mixedAudio] : [microphoneAudio, systemAudio]
+        }
+    }
+}
 #endif

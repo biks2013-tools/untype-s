@@ -450,18 +450,6 @@ public struct MeetingFileNames: Sendable, Equatable {
     /// (a copy can change the audio file's creation date, which the studio
     /// uses otherwise).
     public var studioMetadata: String { stem + ".studio.json" }
-
-    #if os(macOS)
-    /// The audio files a recording with `audio` writes.
-    public func audioFiles(_ audio: MeetingAudioSettings) -> [String] {
-        switch audio.sources {
-        case .none: return []
-        case .microphone: return [microphoneAudio]
-        case .system: return [systemAudio]
-        case .both: return audio.isMixed ? [mixedAudio] : [microphoneAudio, systemAudio]
-        }
-    }
-    #endif
 }
 
 /// One line of a per-side transcript in the format ntakker writes and
