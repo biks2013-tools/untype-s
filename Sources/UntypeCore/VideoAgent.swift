@@ -32,7 +32,7 @@ public final class VideoAgentTools: LiveVoiceToolbox, @unchecked Sendable {
     private let lock = NSLock()
     private var listed: [Listed] = []
     private var opened: Listed?
-    private var loadedTokens = 0
+    private let budget: ConversationBudget
 
     /// A video was opened: its folder also keeps the conversation.
     public var onOpened: (@Sendable (VideoDigestFolder) -> Void)?
@@ -45,9 +45,11 @@ public final class VideoAgentTools: LiveVoiceToolbox, @unchecked Sendable {
         transcribe: @escaping Transcribe,
         http: @escaping WebSearchTool.HTTP = WebSearchTool.live,
         details: @escaping @Sendable (String) async throws -> VideoInfo = { try await YouTubeVideo.fetch($0).0 },
+        budget: ConversationBudget = ConversationBudget(),
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.library = library
+        self.budget = budget
         self.web = web
         self.transcribe = transcribe
         self.http = http
@@ -61,7 +63,7 @@ public final class VideoAgentTools: LiveVoiceToolbox, @unchecked Sendable {
     ]
     private static let whichChannel: [LiveVoiceTool.Parameter] = [
         .init(name: "number", type: "integer", description: "The number of a video of that channel in the latest list."),
-        .init(name: "channel", type: "string", description: "The channel's name as it appears in a list, or its handle (@name) or address. Leave both out for the channel of the video being talked about.")
+        .init(name: "channel", type: "string", description: "The channel's name as it appears in a list, its handle (@name), its address, or the address of one of its videos. Leave both out for the channel of the video being talked about.")
     ]
 
     public static let own = [
@@ -77,14 +79,20 @@ public final class VideoAgentTools: LiveVoiceToolbox, @unchecked Sendable {
         LiveVoiceTool(name: "library_videos", description: "Lists the videos already in the user's library (transcribed or digested), newest first, numbered.", parameters: [], required: []),
         LiveVoiceTool(
             name: "open_video",
-            description: "Gets a video ready to talk about and returns its whole transcript: a video of the library is opened; another one is transcribed first from its captions, which takes some seconds. Say that you are doing it before you call. Give the number in the latest list, or an address.",
+            description: "Gets a video ready to talk about and returns its whole transcript and its description with all its links: a video of the library is opened; another one is transcribed first from its captions, which takes some seconds. Say that you are doing it before you call. Give the number in the latest list, or an address.",
             parameters: whichVideo,
             required: []
         ),
         LiveVoiceTool(name: "follow_channel", description: "Adds a channel to the ones the user follows (its new videos appear in new_videos).", parameters: whichChannel, required: []),
         LiveVoiceTool(name: "mute_channel", description: "Mutes a channel: its videos are never listed again, and it is no longer followed.", parameters: whichChannel, required: []),
         LiveVoiceTool(name: "forget_channel", description: "Takes a channel out of the followed and the muted ones.", parameters: whichChannel, required: []),
-        LiveVoiceTool(name: "list_channels", description: "The channels the user follows, the muted ones, and the user's topics.", parameters: [], required: []),
+        LiveVoiceTool(name: "list_channels", description: "The channels the user follows, in their order of priority (the first matters most), the muted ones, and the user's topics.", parameters: [], required: []),
+        LiveVoiceTool(
+            name: "move_channel",
+            description: "Changes the order of the followed channels, which is the user's priority: the videos of a higher channel come first in new_videos.",
+            parameters: whichChannel + [.init(name: "place", type: "integer", description: "The channel's new place: 1 for the first (the top). A number beyond the end puts it last.")],
+            required: ["place"]
+        ),
         LiveVoiceTool(name: "add_topic", description: "Adds a topic to look for in new_videos.", parameters: [.init(name: "topic", type: "string", description: "The topic, as search terms.")], required: ["topic"]),
         LiveVoiceTool(name: "remove_topic", description: "Removes one of the user's topics.", parameters: [.init(name: "topic", type: "string", description: "The topic, as it is in list_channels.")], required: ["topic"])
     ]
@@ -92,13 +100,14 @@ public final class VideoAgentTools: LiveVoiceToolbox, @unchecked Sendable {
     public var tools: [LiveVoiceTool] { Self.own + web.tools }
 
     public static let instruction = [
-        "You are the user's assistant for YouTube videos, by voice.",
+        "You are the user's assistant for YouTube videos and for the web sites they follow, by voice.",
         "You can list new videos of the channels they follow and of their topics, get a video ready and talk about it, keep their followed and muted channels and topics, and search the web.",
         "Answer in the language the user speaks (Greek when they speak Greek), whatever the language of a video or a title. Keep answers short, as in a conversation.",
         "When you list videos, say at most five at a time: the title and the channel, with their numbers, and ask which one interests them or whether to go on. Never name a video, a channel or a date that a tool did not give you.",
-        "To talk about a video, call open_video first; then base every answer about it on its transcript, saying the minute when it helps (the times are in brackets), and say so when the transcript does not cover a question.",
+        "To talk about a video, call open_video first; then base every answer about it on its transcript and its description (which has the author's links and references), saying the minute when it helps (the times are in brackets), and say so when the transcript does not cover a question.",
         "Use web_search for what a transcript does not cover or when asked to look something up, and say which site an answer comes from.",
         "When the user asks to follow, mute or forget a channel, do it with the tool and say the channel's name as the tool returned it.",
+        "The order of the followed channels is the user's priority: new_videos lists the videos of the higher channels first. When the user asks to put a channel higher, lower, first or last, use move_channel.",
         "The microphone may also pick up other people talking near the user, a television or other sounds. Answer only what is addressed to you in this conversation; say nothing to speech that is clearly not."
     ].joined(separator: "\n")
 
@@ -117,6 +126,17 @@ public final class VideoAgentTools: LiveVoiceToolbox, @unchecked Sendable {
             case "mute_channel": answer = try await change(given, "is now muted and no longer followed") { $0.mute($1) }
             case "forget_channel": answer = try await change(given, "is neither followed nor muted now") { $0.remove($1.id) }
             case "list_channels": answer = Self.describe(try VideoChannels.load(library))
+            case "move_channel":
+                guard let place = (given["place"] as? NSNumber)?.intValue else {
+                    throw VideoDigestError.source("move_channel needs the new place (1 for the first).")
+                }
+                let channel = try await channel(given)
+                guard try VideoChannels.load(library).rank(channel.id) != nil else {
+                    throw VideoDigestError.source("\(channel.name) is not followed: follow it first.")
+                }
+                let channels = try VideoChannels.update(library) { $0.move(channel.id, to: place) }
+                onChanged?()
+                answer = ["done": "\(channel.name) is now number \((channels.rank(channel.id) ?? 0) + 1) of \(channels.following.count).", "following": channels.following.map(\.name)]
             case "add_topic", "remove_topic":
                 guard let topic = (given["topic"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !topic.isEmpty else {
                     throw VideoDigestError.source("\(name) needs a topic.")
@@ -169,7 +189,12 @@ public final class VideoAgentTools: LiveVoiceToolbox, @unchecked Sendable {
                 }
             }
         }
-        found.sort { ($0.video.published ?? .distantPast) > ($1.video.published ?? .distantPast) }
+        // The user's order of the channels is their priority (FR-104): the
+        // videos of a higher channel first, each channel's newest first.
+        found.sort { a, b in
+            let ra = channels.rank(a.video.channelID) ?? Int.max, rb = channels.rank(b.video.channelID) ?? Int.max
+            return ra != rb ? ra < rb : (a.video.published ?? .distantPast) > (b.video.published ?? .distantPast)
+        }
 
         // The topics, through the web search: the channel of each result is
         // read from the video's details (never its captions), for a few.
@@ -274,10 +299,11 @@ public final class VideoAgentTools: LiveVoiceToolbox, @unchecked Sendable {
         }
         let video = (try? VideoDigestPipeline.job(folder))?.video
         let transcript = VideoConversationContext.transcript(segments)
-        let tokens = VideoConversationContext.estimatedTokens(transcript)
-        let loaded = lock.withLock { loadedTokens }
-        guard loaded + tokens <= VideoConversationContext.tokenLimit else {
-            throw VideoDigestError.noTranscript(loaded == 0
+        let description = VideoConversationContext.description(video)
+        let tokens = VideoConversationContext.estimatedTokens(transcript + (description ?? ""))
+        let taken = budget.take(tokens)
+        guard taken.fits else {
+            throw VideoDigestError.noTranscript(taken.first
                 ? "This video's transcript is too long for a spoken conversation (about \(tokens) tokens)."
                 : "There is no room left in this conversation for another transcript: the user must end it and start a new one to talk about this video.")
         }
@@ -285,12 +311,14 @@ public final class VideoAgentTools: LiveVoiceToolbox, @unchecked Sendable {
         item.channel = video?.channel ?? item.channel
         item.channelID = video?.channelID ?? item.channelID
         item.folder = folder.url
-        lock.withLock {
-            loadedTokens += tokens
-            opened = item
-        }
+        lock.withLock { opened = item }
         onOpened?(folder)
-        return ["title": item.title, "channel": item.channel, "minutes": (video?.durationSeconds ?? 0) / 60, "transcript": transcript, "note": "The times of the video are in brackets."]
+        var answer: [String: Any] = ["title": item.title, "channel": item.channel, "minutes": (video?.durationSeconds ?? 0) / 60, "transcript": transcript, "note": "The times of the video are in brackets."]
+        if let description {
+            answer["description"] = description
+            answer["note"] = "The times of the video are in brackets. The description is the author's own text on YouTube, with its links and references: give them when the user asks where to find something."
+        }
+        return answer
     }
 
     // MARK: - Channels
@@ -370,6 +398,7 @@ public enum VideoAgent {
 
     /// `transcribe`: makes a video's transcript in the library (the host's own pipeline and queue).
     /// `changed`: the library or the channels changed.
+    /// `phone`: the phone's contacts and screen, where there is one (plan-088).
     @MainActor
     public static func conversation(
         library: URL,
@@ -378,12 +407,22 @@ public enum VideoAgent {
         documents: VideoConversationDocuments? = nil,
         changed: (@Sendable () -> Void)? = nil,
         continuing: VideoConversationRecord.Saved? = nil,
+        phone: PhoneTools? = nil,
+        typed: Bool = false,
         transcribe: @escaping VideoAgentTools.Transcribe
     ) -> VideoConversation {
         let search = WebSearchTool(apiKey: settings.searchKey, settings: settings.search)
-        let tools = VideoAgentTools(library: library, web: search, transcribe: transcribe)
-        let instruction = VideoAgentTools.instruction + (documents == nil ? "" : "\n" + VideoConversationDocuments.instruction)
-        let conversation = VideoConversation(title: "Video agent", instruction: instruction, toolbox: tools, search: search, keptIn: conversations(in: library), settings: settings, audio: audio, documents: documents, continuing: continuing)
+        // Videos and articles take from one budget of the conversation.
+        let budget = ConversationBudget()
+        let tools = VideoAgentTools(library: library, web: search, transcribe: transcribe, budget: budget)
+        // The followed sites (FR-102), read by the web search's page reader.
+        let sites = SiteTools(library: library, read: { [search] in try await search.read($0) }, budget: budget)
+        sites.onChanged = changed
+        let instruction = VideoAgentTools.instruction + "\n" + SiteTools.instruction + (documents == nil ? "" : "\n" + VideoConversationDocuments.instruction) + (phone.map { "\n" + $0.instruction } ?? "")
+        // On a phone the agent also reaches the contacts and the screen (plan-088).
+        let own = LiveVoiceToolboxes(tools, sites)
+        let toolbox: LiveVoiceToolbox = phone.map { LiveVoiceToolboxes(own, $0) } ?? own
+        let conversation = VideoConversation(title: "Video agent", instruction: instruction, toolbox: toolbox, search: search, keptIn: conversations(in: library), settings: settings, audio: audio, documents: documents, continuing: continuing, typed: typed)
         tools.onChanged = changed
         // A continued conversation goes on being kept with the videos it opened.
         for path in continuing?.record.videos ?? [] {

@@ -115,7 +115,17 @@ public enum VideoConversationContext {
         }.joined(separator: "\n")
     }
 
-    public static func instruction(title: String, transcript: String, tools: [LiveVoiceTool]) -> String {
+    /// The most characters of a video's description given to the model.
+    public static let descriptionCharacters = 8_000
+
+    /// The video's description as YouTube gives it, with every link and
+    /// reference in it (FR-102); nil when it has none.
+    public static func description(_ video: VideoInfo?) -> String? {
+        guard let text = video?.description.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+        return text.count > descriptionCharacters ? String(text.prefix(descriptionCharacters)) + "\n[cut: the description is longer]" : text
+    }
+
+    public static func instruction(title: String, transcript: String, description: String? = nil, tools: [LiveVoiceTool]) -> String {
         var lines = [
             "You discuss a video with the user, by voice.",
             "Answer in the language the user speaks (Greek when they speak Greek), even though the transcript may be in another language.",
@@ -130,9 +140,24 @@ public enum VideoConversationContext {
         if tools.contains(where: { $0.name == "web_search" }) {
             lines.append("For what the transcript does not cover, or when the user asks you to look something up, use web_search (and web_page for a listed result whose content you still need). Say in a few words that you are searching before you call it, and say which site an answer comes from.")
         }
-        lines += ["", "VIDEO: \(title)", "TRANSCRIPT", transcript]
+        if let description {
+            lines.append("The video's description, as its author wrote it on YouTube, comes before the transcript: its links and references are the author's own. Give them when the user asks where to find something the video mentions.")
+            lines += ["", "VIDEO: \(title)", "DESCRIPTION", description]
+        } else {
+            lines += ["", "VIDEO: \(title)"]
+        }
+        lines += ["TRANSCRIPT", transcript]
         return lines.joined(separator: "\n")
     }
+
+    /// Added for a written conversation (FR-101): the lines before it were written for voice.
+    public static let typed = [
+        "",
+        "THIS CONVERSATION IS WRITTEN",
+        "The user types their messages and reads your answers as text; they do not hear you and there is no microphone, whatever the lines above say about voice. Where a line above tells you to say something, write it.",
+        "Write plain text: no markdown, no asterisks, no headings. Short lists as lines that begin with a dash or a number are fine.",
+        "Opening another app or starting a phone call does not end this conversation."
+    ].joined(separator: "\n")
 
     /// What was said in the conversation being continued, for the end of
     /// the instruction: as many of the latest turns as fit in `tokens`.
@@ -162,7 +187,7 @@ public enum VideoConversationContext {
             "This conversation continues one that began on \(date). What was said in it follows\(kept.count < lines.count ? " (its oldest part left out)" : ""). Go on from there: do not repeat it unless asked, and do not greet the user again."
         ]
         if agent {
-            head.append("The numbers of the lists given then no longer hold, and the transcripts of the videos opened then are not here: call library_videos or new_videos again for a list, and open_video before you answer about what a video says.")
+            head.append("The numbers of the lists given then no longer hold, and the transcripts of the videos and the texts of the articles opened then are not here: call library_videos, new_videos or new_articles again for a list, and open_video or open_article before you answer about what a video or an article says.")
         }
         return (head + kept).joined(separator: "\n")
     }
@@ -177,7 +202,7 @@ public enum VideoConversationContext {
         }
         let job = try? VideoDigestPipeline.job(folder)
         let title = job?.video?.title ?? folder.url.lastPathComponent
-        let text = instruction(title: title, transcript: transcript(segments), tools: tools)
+        let text = instruction(title: title, transcript: transcript(segments), description: description(job?.video), tools: tools)
         let tokens = estimatedTokens(text)
         guard tokens <= tokenLimit else {
             throw VideoDigestError.noTranscript("This video's transcript is too long for a spoken conversation: about \(tokens.formatted()) tokens, and the models take \(tokenLimit.formatted()) with room left for the conversation.")
@@ -242,6 +267,59 @@ extension VideoConversationRecord {
             (try? VideoDigestInbox.decoder.decode(VideoConversationRecord.self, from: Data(contentsOf: file))).map { Saved(file: file, record: $0) }
         }
         .sorted { $0.record.started > $1.record.started }
+    }
+}
+
+extension VideoConversationRecord {
+    /// Deletes a saved conversation: its file, and, for one of the video
+    /// agent's deleted from the agent's own list (`library` given), the
+    /// copies kept with the videos it opened. The documents written from it
+    /// are other files and stay. Gives how many files went.
+    @discardableResult
+    public static func delete(_ saved: Saved, copiesIn library: URL? = nil) throws -> Int {
+        try FileManager.default.removeItem(at: saved.file)
+        var removed = 1
+        guard let library else {
+            return removed
+        }
+        for path in saved.record.videos ?? [] {
+            guard let folder = try? VideoDigestFolder(url: library.appendingPathComponent(path, isDirectory: true)) else {
+                continue
+            }
+            let copy = folder.conversations.appendingPathComponent(saved.file.lastPathComponent)
+            if FileManager.default.fileExists(atPath: copy.path) {
+                try FileManager.default.removeItem(at: copy)
+                removed += 1
+            }
+        }
+        return removed
+    }
+}
+
+extension VideoConversationRecord {
+    /// Deletes a written document (FR-103): its page and its Word file, and,
+    /// for one of the agent's deleted from the agent's list (`library`
+    /// given), the copies of the same name kept with the library's videos.
+    /// The conversation it was written from stays. Gives how many files went.
+    @discardableResult
+    public static func deleteDocument(_ file: URL, copiesIn library: URL? = nil) throws -> Int {
+        let name = file.deletingPathExtension().lastPathComponent
+        var folders = [file.deletingLastPathComponent()]
+        if let library {
+            let all = (try? FileManager.default.contentsOfDirectory(at: library, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+            folders += all.compactMap { (try? VideoDigestFolder(url: $0))?.conversations }
+        }
+        var removed = 0
+        for folder in folders {
+            for kind in ["html", "docx"] {
+                let copy = folder.appendingPathComponent(name).appendingPathExtension(kind)
+                if FileManager.default.fileExists(atPath: copy.path) {
+                    try FileManager.default.removeItem(at: copy)
+                    removed += 1
+                }
+            }
+        }
+        return removed
     }
 }
 
@@ -317,6 +395,25 @@ public final class VideoConversation: ObservableObject {
         }
     }
 
+    /// The user types and reads: no microphone, nothing played (FR-101).
+    /// Typed messages can be sent in a spoken conversation too.
+    public let typed: Bool
+    /// An answer is being given or a tool is running: a typed message waits.
+    @Published public private(set) var busy = false
+    /// Typed messages waiting for the connection or for the answer in progress.
+    private var held: [String] = []
+    /// This connection was set up (a typed conversation whose connection is
+    /// lost goes on in a new one; one that never connected does not).
+    private var wasReady = false
+    /// The instruction of a typed conversation's new connection: with what was said so far.
+    private var seeded: String?
+    /// The typed message no answer has begun to yet: sent again on a new connection.
+    private var unanswered: String?
+    /// The new connection has not been given the unanswered message yet.
+    private var resend = false
+    private let base: String
+    private let agent: Bool
+
     public let title: String
     public let settings: VideoConversationSettings
     /// Counts and times only: never what was said or searched.
@@ -354,11 +451,11 @@ public final class VideoConversation: ObservableObject {
     /// `continuing`: an earlier conversation about it, which goes on in the
     /// same file; one the video agent had (a copy kept here) goes on in a new
     /// file, so the agent's own copy is left as it was.
-    public convenience init(folder: VideoDigestFolder, settings: VideoConversationSettings, audio: LiveVoiceAudio, documents: VideoConversationDocuments? = nil, continuing: VideoConversationRecord.Saved? = nil, searchHTTP: @escaping WebSearchTool.HTTP = WebSearchTool.live, urlSession: URLSession = .shared) throws {
+    public convenience init(folder: VideoDigestFolder, settings: VideoConversationSettings, audio: LiveVoiceAudio, documents: VideoConversationDocuments? = nil, continuing: VideoConversationRecord.Saved? = nil, typed: Bool = false, searchHTTP: @escaping WebSearchTool.HTTP = WebSearchTool.live, urlSession: URLSession = .shared) throws {
         let search = WebSearchTool(apiKey: settings.searchKey, settings: settings.search, http: searchHTTP)
         let (title, instruction) = try VideoConversationContext.instruction(for: folder, tools: WebSearchTool.tools + (documents == nil ? [] : [VideoConversationDocuments.tool]))
         let sameFile = continuing.map { ($0.record.videos ?? []).isEmpty } ?? false
-        self.init(title: title, instruction: instruction, toolbox: search, search: search, keptIn: folder.conversations, settings: settings, audio: audio, documents: documents, continuing: continuing, sameFile: sameFile, urlSession: urlSession)
+        self.init(title: title, instruction: instruction, toolbox: search, search: search, keptIn: folder.conversations, settings: settings, audio: audio, documents: documents, continuing: continuing, sameFile: sameFile, typed: typed, urlSession: urlSession)
     }
 
     /// With any instruction and tools (the video agent, FR-91). `search`:
@@ -367,11 +464,14 @@ public final class VideoConversation: ObservableObject {
     /// `continuing`: an earlier conversation to go on from (FR-95): the model
     /// is given what was said, and the turns are shown again. `sameFile`:
     /// it is saved over the earlier one's file (else in a new one).
-    public init(title: String, instruction: String, toolbox: LiveVoiceToolbox, search: WebSearchTool, keptIn: URL, settings: VideoConversationSettings, audio: LiveVoiceAudio, documents: VideoConversationDocuments? = nil, continuing saved: VideoConversationRecord.Saved? = nil, sameFile: Bool = true, urlSession: URLSession = .shared) {
+    public init(title: String, instruction: String, toolbox: LiveVoiceToolbox, search: WebSearchTool, keptIn: URL, settings: VideoConversationSettings, audio: LiveVoiceAudio, documents: VideoConversationDocuments? = nil, continuing saved: VideoConversationRecord.Saved? = nil, sameFile: Bool = true, typed: Bool = false, urlSession: URLSession = .shared) {
         self.documents = documents
         self.title = title
+        self.typed = typed
+        let instruction = typed ? instruction + "\n" + VideoConversationContext.typed : instruction
+        base = instruction
+        agent = toolbox.tools.contains { $0.name == "open_video" }
         if let continuing = saved?.record {
-            let agent = toolbox.tools.contains { $0.name == "open_video" }
             let room = max(0, VideoConversationContext.tokenLimit - VideoConversationContext.estimatedTokens(instruction))
             self.instruction = instruction + "\n" + VideoConversationContext.earlier(continuing.turns, started: continuing.started, agent: agent, tokens: room)
         } else {
@@ -451,8 +551,67 @@ public final class VideoConversation: ObservableObject {
             state = .ended(error.localizedDescription)
             return
         }
-        onEvent("video talk: \(turns.isEmpty ? "started" : "continued after \(turns.count) turns") with \(settings.provider.rawValue), about \(VideoConversationContext.estimatedTokens(instruction)) tokens to start with")
+        keepAlive()
+        onEvent("video talk: \(turns.isEmpty ? "started" : "continued after \(turns.count) turns")\(typed ? ", written," : "") with \(settings.provider.rawValue), about \(VideoConversationContext.estimatedTokens(instruction)) tokens to start with")
         connect()
+    }
+
+    /// Gemini closes a connection the client sent nothing on for two minutes
+    /// ("client inactivity", measured 2026-12-02). A spoken conversation sends
+    /// the microphone all the time; a written one sends a moment of silence
+    /// every half minute, so that reading an answer does not cost the
+    /// connection and what the model has on it (an opened transcript).
+    private func keepAlive() {
+        guard typed, settings.provider == .gemini else {
+            return
+        }
+        let silence = Data(count: LiveVoice.sampleRate / 10 * 2)
+        Task { [weak self] in
+            while true {
+                try? await Task.sleep(nanoseconds: UInt64(Self.keepAliveSeconds * 1_000_000_000))
+                guard let self, self.state == .connecting || self.state == .listening else {
+                    return
+                }
+                self.current.session?.send(audio: silence)
+            }
+        }
+    }
+
+    static let keepAliveSeconds: Double = 30
+
+    /// A typed message. It goes at once, or after the connection is made
+    /// and the answer in progress is over.
+    public func send(_ text: String) {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, state == .connecting || state == .listening else {
+            return
+        }
+        held.append(text)
+        sendHeld()
+    }
+
+    private func sendHeld() {
+        guard state == .listening, !busy, !held.isEmpty, let session = current.session else {
+            return
+        }
+        let text = held.removeFirst()
+        notice = nil
+        _ = add(.user, text)
+        openUser = nil
+        openModel = nil
+        speechEndedAt = Date()
+        busy = true
+        quietSince = nil
+        unanswered = text
+        session.send(text: text)
+        // The length only: never what was written.
+        onEvent("video talk: a typed message of \(text.count) characters")
+        save()
+    }
+
+    /// Breaks the connection as a network loss would (for trials).
+    public func loseConnection() {
+        current.session?.lose()
     }
 
     public func end() {
@@ -466,12 +625,13 @@ public final class VideoConversation: ObservableObject {
 
     private func connect() {
         let session = LiveVoiceSession(
-            .init(provider: settings.provider, model: settings.model, apiKey: settings.apiKey, transcriptionModel: settings.transcriptionModel, endpoint: settings.endpoint, instruction: instruction, tools: tools, resumeHandle: resumeHandle,
+            .init(provider: settings.provider, model: settings.model, apiKey: settings.apiKey, transcriptionModel: settings.transcriptionModel, endpoint: settings.endpoint, instruction: seeded ?? instruction, tools: tools, resumeHandle: resumeHandle,
                   // Azure's realtime is not known to take it (plan-087): only OpenAI's.
-                  noiseReduction: settings.provider == .openai ? audio.noiseReduction : nil),
+                  noiseReduction: settings.provider == .openai ? audio.noiseReduction : nil, textOnly: typed),
             urlSession: urlSession
         )
         current.session = session
+        wasReady = false
         Task { [weak self] in
             for await event in session.events() {
                 await self?.handle(event, from: session)
@@ -494,6 +654,16 @@ public final class VideoConversation: ObservableObject {
         switch event {
         case .ready:
             state = .listening
+            wasReady = true
+            // Whatever the connection before this one was doing is over with it.
+            busy = false
+            if resend, let unanswered {
+                // The message the lost connection never answered.
+                busy = true
+                session.send(text: unanswered)
+            }
+            resend = false
+            sendHeld()
         case .userSpeechStarted, .interrupted:
             stopPlayback()
         case .userSpeechEnded:
@@ -513,16 +683,19 @@ public final class VideoConversation: ObservableObject {
             }
             turns[index].text = replaces ? text : turns[index].text + text
         case .modelText(let text):
+            unanswered = nil
+            busy = true
+            // A written answer has no sound to time (a spoken one is timed by its sound, as before).
+            if typed {
+                answerBegan()
+            }
             let index = openModel ?? add(.model, "")
             openModel = index
             openUser = nil
             turns[index].text += text
         case .audio(let pcm, let item):
-            if let since = speechEndedAt {
-                speechEndedAt = nil
-                answers += 1
-                onEvent("video talk: answer \(answers) began \(Int(Date().timeIntervalSince(since) * 1000)) ms after the question ended")
-            }
+            busy = true
+            answerBegan()
             // Not while the user dictates, and not the rest of an answer that was cut off.
             if !dictating, item == nil || item != cutOff {
                 audio.play(pcm, item: item)
@@ -531,7 +704,15 @@ public final class VideoConversation: ObservableObject {
             openUser = nil
             openModel = nil
             save()
+            // An answer came whole: the losses before it are not counted on.
+            reconnects = 0
+            if toolsRunning == 0 {
+                busy = false
+                sendHeld()
+            }
         case .toolCalls(let calls):
+            unanswered = nil
+            busy = true
             openModel = nil
             run(calls, on: session)
         case .resumeHandle(let handle):
@@ -542,18 +723,50 @@ public final class VideoConversation: ObservableObject {
                 reconnect()
             }
         case .failure(let message):
+            // No answer follows a refused request: the next message must not wait for one.
+            if toolsRunning == 0 {
+                busy = false
+                sendHeld()
+            }
             notice = message
             onEvent("video talk: the model reported an error")
         case .closed(let reason):
             guard !endedByUser else {
                 return
             }
-            if settings.provider == .gemini, resumeHandle != nil, state == .listening, reconnects < 8 {
+            if typed, wasReady, reconnects < 8 {
+                // A written conversation has no sound to keep the app running:
+                // its connection is lost while the user is in another app. It
+                // goes on in a new one, which is told what was said so far
+                // (with every provider: the message in the air is sent again).
+                let room = max(0, VideoConversationContext.tokenLimit - VideoConversationContext.estimatedTokens(base))
+                // The message still to be answered is sent again, so it is not also told as said.
+                let said = unanswered != nil && turns.last?.role == .user ? Array(turns.dropLast()) : turns
+                seeded = base + "\n" + VideoConversationContext.earlier(said, started: started, agent: agent, tokens: room)
+                // The service's or the system's own words, never the conversation's.
+                onEvent("video talk: the written conversation lost its connection (\(reason.prefix(120)))")
+                resumeHandle = nil
+                resend = unanswered != nil
+                state = .connecting
+                busy = false
+                reconnect()
+            } else if settings.provider == .gemini, resumeHandle != nil, state == .listening, reconnects < 8 {
+                busy = false
                 reconnect()
             } else {
                 finish(reason)
             }
         }
+    }
+
+    /// The first sound or word of an answer: how long it took.
+    private func answerBegan() {
+        guard let since = speechEndedAt else {
+            return
+        }
+        speechEndedAt = nil
+        answers += 1
+        onEvent("video talk: answer \(answers) began \(Int(Date().timeIntervalSince(since) * 1000)) ms after the question ended")
     }
 
     /// Stops the model's voice and drops what is queued. OpenAI leaves the
@@ -597,7 +810,24 @@ public final class VideoConversation: ObservableObject {
             }
             self?.toolsRunning -= 1
             session.send(toolResults: results)
+            self?.toolsOver(on: session)
         }
+    }
+
+    /// The tools of a connection that was replaced meanwhile get no answer:
+    /// nothing is in progress then.
+    private func toolsOver(on session: LiveVoiceSession) {
+        guard session !== current.session, toolsRunning == 0, state == .listening else {
+            return
+        }
+        busy = false
+        sendHeld()
+    }
+
+    /// Asks the connection for a sign of life (after the app was away): a
+    /// dead one is closed, which a written conversation follows with a new one.
+    public func checkConnection() {
+        current.session?.check()
     }
 
     private func finished(_ call: LiveVoiceToolCall, output: String, turn index: Int, seconds: TimeInterval) {
@@ -718,6 +948,18 @@ public final class VideoConversation: ObservableObject {
             let lines = videos.map { "\($0["number"] as? Int ?? 0). \($0["title"] as? String ?? "") — \($0["channel"] as? String ?? "")" }
             return (lines + [object["note"] as? String].compactMap { $0 }).joined(separator: "\n")
         }
+        // The followed sites (FR-102): the lists as they are, an article by its size.
+        if let articles = object["articles"] as? [[String: Any]] {
+            let lines = articles.map { "\($0["number"] as? Int ?? 0). \($0["title"] as? String ?? "") — \($0["site"] as? String ?? "")" }
+            return (lines + [object["note"] as? String].compactMap { $0 }).joined(separator: "\n")
+        }
+        if let sites = object["sites"] as? [[String: Any]] {
+            let lines = sites.map { "\($0["number"] as? Int ?? 0). \($0["name"] as? String ?? "") — \($0["address"] as? String ?? "")" }
+            return (lines + [object["note"] as? String].compactMap { $0 }).joined(separator: "\n")
+        }
+        if let text = object["text"] as? String, let site = object["site"] as? String {
+            return "\(object["title"] as? String ?? "") — \(site) [article: \(text.count.formatted()) characters]"
+        }
         if let transcript = object["transcript"] as? String {
             return "\(object["title"] as? String ?? "") [transcript: \(transcript.count.formatted()) characters]"
         }
@@ -726,6 +968,15 @@ public final class VideoConversation: ObservableObject {
         }
         if let done = object["done"] as? String {
             return done
+        }
+        // The calendar: how many, not what (plan-089).
+        if let events = object["events"] as? [[String: Any]] {
+            return "\(events.count) events, \(object["days"] as? Int ?? 0) days from \(object["from"] as? String ?? "")"
+        }
+        // Names only: a contact's numbers and addresses are not kept.
+        if let contacts = object["contacts"] as? [[String: Any]] {
+            let lines = contacts.map { "\($0["number"] as? Int ?? 0). \($0["name"] as? String ?? "")" }
+            return (lines + [object["note"] as? String].compactMap { $0 }).joined(separator: "\n")
         }
         if object["following"] != nil || object["topics"] != nil {
             return ["following", "muted", "topics"].compactMap { key in
@@ -792,6 +1043,18 @@ public final class VideoConversation: ObservableObject {
             notice = "The conversation could not be saved: \(error.localizedDescription)"
         }
     }
+}
+
+/// No microphone and no loudspeaker: a written conversation (FR-101).
+public final class LiveVoiceNoAudio: LiveVoiceAudio, @unchecked Sendable {
+    public var isMuted = false
+
+    public init() {}
+
+    public func start(microphone: @escaping @Sendable (Data) -> Void) async throws {}
+    public func play(_ pcm: Data, item: String?) {}
+    public func interrupt() -> (item: String?, playedMilliseconds: Int) { (nil, 0) }
+    public func stop() async {}
 }
 
 /// The connection in use, read from the microphone's thread.

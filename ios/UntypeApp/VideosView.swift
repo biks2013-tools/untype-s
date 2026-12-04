@@ -582,6 +582,103 @@ struct WebPage: UIViewRepresentable {
 }
 
 /// The followed and muted channels and the topics (FR-91).
+/// A channel's latest videos, as YouTube lists them (FR-105): to judge
+/// what it publishes and how often before giving it a priority.
+struct ChannelLatestView: View {
+    let channel: VideoChannel
+    @Environment(\.dismiss) private var dismiss
+    @State private var videos: [FoundVideo]?
+    @State private var problem: String?
+
+    private var lastMonth: Int {
+        let cutoff = Date().addingTimeInterval(-30 * 86_400)
+        return (videos ?? []).filter { ($0.published ?? .distantPast) >= cutoff }.count
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if let videos {
+                    Section {
+                        ForEach(videos, id: \.id) { video in
+                            Link(destination: URL(string: YouTubeVideo.watchURL(video.id))!) {
+                                HStack(alignment: .top, spacing: 12) {
+                                    AsyncImage(url: URL(string: "https://img.youtube.com/vi/\(video.id)/mqdefault.jpg")) { image in
+                                        image.resizable().aspectRatio(16 / 9, contentMode: .fill)
+                                    } placeholder: {
+                                        Color.secondary.opacity(0.15)
+                                    }
+                                    .frame(width: 120, height: 68)
+                                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(video.title).font(.subheadline).foregroundStyle(.primary).lineLimit(3)
+                                        if let published = video.published {
+                                            Text(published.formatted(.relative(presentation: .named))).font(.caption).foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } header: {
+                        Text(videos.isEmpty ? "No videos" : "\(lastMonth) in the last 30 days · latest \(videos.count)")
+                    } footer: {
+                        Text("Tap a video to watch it on YouTube.")
+                    }
+                } else if let problem {
+                    Text(problem).foregroundStyle(.orange)
+                } else {
+                    HStack { Spacer(); ProgressView(); Spacer() }
+                }
+            }
+            .navigationTitle(channel.name)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .task {
+                do {
+                    videos = try await YouTubeChannels.latest(channel.id)
+                    DictationEngine.log.notice("channels: latest videos shown, \(videos?.count ?? 0, privacy: .public)")
+                } catch {
+                    problem = "The channel's videos could not be read: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+}
+
+/// The followed channels alone, numbered, with their handles always shown:
+/// drag one to change the priority (FR-104). Saved at once.
+struct ChannelPriorityView: View {
+    @ObservedObject var model: VideoChannelsModel
+
+    var body: some View {
+        List {
+            Section {
+                ForEach(Array(model.channels.following.enumerated()), id: \.element.id) { place, channel in
+                    HStack(spacing: 12) {
+                        Text("\(place + 1)")
+                            .font(.subheadline.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(place == 0 ? Color.white : Color.accentColor)
+                            .frame(width: 26, height: 26)
+                            .background(Circle().fill(place == 0 ? Color.accentColor : Color.accentColor.opacity(0.15)))
+                        Text(channel.name)
+                    }
+                }
+                .onMove { model.move(fromOffsets: $0, toOffset: $1) }
+                .deleteDisabled(true)
+            } footer: {
+                Text("Drag a channel by its handle. Number 1 comes first when the agent tells you the new videos.")
+            }
+            if let problem = model.problem {
+                Text(problem).font(.footnote).foregroundStyle(.orange)
+            }
+        }
+        // The handles are always there: nothing to tap first.
+        .environment(\.editMode, .constant(.active))
+        .navigationTitle("Priority")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
 struct ChannelsView: View {
     @StateObject var model: VideoChannelsModel
     /// A text shared to untype: its channels are looked for at once.
@@ -590,6 +687,17 @@ struct ChannelsView: View {
     @State private var address = ""
     @State private var topic = ""
     @State private var text = ""
+    @State private var site = ""
+    /// A channel whose latest videos are shown (FR-105).
+    @State private var preview: VideoChannel?
+
+    private func followSite() {
+        let address = site
+        Task {
+            await model.followSite(address)
+            if model.problem == nil { site = "" }
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -671,25 +779,93 @@ struct ChannelsView: View {
                         Text(problem).font(.footnote).foregroundStyle(.orange)
                     }
                 }
-                Section("Following") {
+                Section {
                     if model.channels.following.isEmpty { Text("No channel yet.").foregroundStyle(.secondary) }
-                    ForEach(model.channels.following) { channel in
-                        Text(channel.name)
+                    if model.channels.following.count > 1 {
+                        NavigationLink {
+                            ChannelPriorityView(model: model)
+                        } label: {
+                            Label("Change priority", systemImage: "arrow.up.arrow.down")
+                        }
+                    }
+                    ForEach(Array(model.channels.following.enumerated()), id: \.element.id) { place, channel in
+                        HStack(spacing: 12) {
+                            Text("\(place + 1)")
+                                .font(.subheadline.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(place == 0 ? Color.white : Color.accentColor)
+                                .frame(width: 26, height: 26)
+                                .background(Circle().fill(place == 0 ? Color.accentColor : Color.accentColor.opacity(0.15)))
+                            Text(channel.name)
+                            Spacer()
+                            Menu {
+                                Button { preview = channel } label: { Label("Latest videos", systemImage: "play.rectangle.on.rectangle") }
+                                Button { model.mute(channel) } label: { Label("Mute", systemImage: "speaker.slash") }
+                                Button(role: .destructive) { model.forget(channel) } label: { Label("Remove", systemImage: "trash") }
+                            } label: {
+                                Image(systemName: "ellipsis.circle").imageScale(.large)
+                            }
+                            .accessibilityLabel("Mute or remove \(channel.name)")
+                        }
                             .swipeActions {
                                 Button("Remove", role: .destructive) { model.forget(channel) }
                                 Button("Mute") { model.mute(channel) }.tint(.orange)
                             }
                     }
+                } header: {
+                    Text("Following")
+                } footer: {
+                    Text("Numbered by priority: the agent tells you the new videos of number 1 first. You can also ask it, for example \u{201C}put this channel first\u{201D}.")
                 }
                 Section("Muted") {
                     if model.channels.muted.isEmpty { Text("No channel is muted.").foregroundStyle(.secondary) }
                     ForEach(model.channels.muted) { channel in
-                        Text(channel.name)
+                        HStack {
+                            Text(channel.name).foregroundStyle(.secondary)
+                            Spacer()
+                            Menu {
+                                Button { preview = channel } label: { Label("Latest videos", systemImage: "play.rectangle.on.rectangle") }
+                                Button { model.follow(channel) } label: { Label("Follow", systemImage: "plus.circle") }
+                                Button { model.forget(channel) } label: { Label("Unmute", systemImage: "speaker.wave.2") }
+                            } label: {
+                                Image(systemName: "ellipsis.circle").imageScale(.large)
+                            }
+                            .accessibilityLabel("Follow or unmute \(channel.name)")
+                        }
                             .swipeActions {
                                 Button("Unmute") { model.forget(channel) }
                                 Button("Follow") { model.follow(channel) }.tint(.green)
                             }
                     }
+                }
+                Section {
+                    ForEach(model.sites) { site in
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(site.name)
+                                Text(site.address.replacingOccurrences(of: "https://", with: "") + (site.feed == nil ? "" : " · feed")).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Menu {
+                                Button(role: .destructive) { model.forgetSite(site) } label: { Label("Remove", systemImage: "trash") }
+                            } label: {
+                                Image(systemName: "ellipsis.circle").imageScale(.large)
+                            }
+                            .accessibilityLabel("Remove \(site.name)")
+                        }
+                        .swipeActions { Button("Remove", role: .destructive) { model.forgetSite(site) } }
+                    }
+                    HStack {
+                        TextField("A site's address, e.g. anthropic.com/news", text: $site)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                            .onSubmit(followSite)
+                        Button("Follow", action: followSite).disabled(site.trimmingCharacters(in: .whitespaces).isEmpty || model.working)
+                    }
+                } header: {
+                    Text("Sites")
+                } footer: {
+                    Text("The agent tells you the new articles of these sites when you ask, and reads one to talk about it. Give the page that lists the articles, or the site's RSS feed.")
                 }
                 Section {
                     ForEach(model.channels.topics, id: \.self) { topic in
@@ -703,7 +879,7 @@ struct ChannelsView: View {
                 } header: {
                     Text("Topics")
                 } footer: {
-                    Text("The agent lists the new videos of the followed channels and what the web search finds for the topics, never those of a muted channel. Swipe a line to change it; you can also ask the agent to follow or mute the channel of a video. Shared with the Mac.")
+                    Text("The agent lists the new videos of the followed channels and what the web search finds for the topics, never those of a muted channel. Tap ⋯ (or swipe a line) to mute, follow or remove a channel, and Change priority to put one higher; you can also ask the agent to follow or mute the channel of a video. Shared with the Mac.")
                 }
             }
             .navigationTitle("Channels")
@@ -716,6 +892,11 @@ struct ChannelsView: View {
             }
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
             .refreshable { model.reload() }
+            .sheet(item: $preview) { channel in
+                ChannelLatestView(channel: channel)
+            }
+            // The agent changed them while they are on the screen.
+            .onReceive(NotificationCenter.default.publisher(for: .untypeFollowedChanged)) { _ in model.reload() }
         }
     }
 

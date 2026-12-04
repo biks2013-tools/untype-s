@@ -161,6 +161,11 @@ enum LiveVoiceWire {
         json(["realtimeInput": ["audio": ["data": pcm.base64EncodedString(), "mimeType": "audio/pcm;rate=\(LiveVoice.sampleRate)"]]])
     }
 
+    /// A typed message: a whole user turn, which the model answers at once.
+    static func geminiText(_ text: String) -> String {
+        json(["clientContent": ["turns": [["role": "user", "parts": [["text": text]]]], "turnComplete": true]])
+    }
+
     static func geminiToolResults(_ results: [(call: LiveVoiceToolCall, output: String)]) -> String {
         let responses = results.map { result -> [String: Any] in
             let object = (try? JSONSerialization.jsonObject(with: Data(result.output.utf8))) as? [String: Any]
@@ -245,7 +250,7 @@ enum LiveVoiceWire {
         return url
     }
 
-    static func openAISetup(instruction: String, tools: [LiveVoiceTool], transcriptionModel: String, noiseReduction: LiveVoiceNoiseReduction? = nil) -> String {
+    static func openAISetup(instruction: String, tools: [LiveVoiceTool], transcriptionModel: String, noiseReduction: LiveVoiceNoiseReduction? = nil, textOnly: Bool = false) -> String {
         let format: [String: Any] = ["type": "audio/pcm", "rate": LiveVoice.sampleRate]
         var input: [String: Any] = ["format": format, "turn_detection": ["type": "semantic_vad"], "transcription": ["model": transcriptionModel]]
         if let noiseReduction {
@@ -254,7 +259,8 @@ enum LiveVoiceWire {
         }
         let session: [String: Any] = [
             "type": "realtime",
-            "output_modalities": ["audio"],
+            // Text only: the answers come as text, nothing is spoken (FR-101).
+            "output_modalities": [textOnly ? "text" : "audio"],
             "instructions": instruction,
             "tools": tools.map { ["type": "function", "name": $0.name, "description": $0.description, "parameters": $0.schema] as [String: Any] },
             "tool_choice": "auto",
@@ -268,6 +274,12 @@ enum LiveVoiceWire {
 
     static func openAIAudio(_ pcm: Data) -> String {
         json(["type": "input_audio_buffer.append", "audio": pcm.base64EncodedString()])
+    }
+
+    /// A typed message, then the request to answer it.
+    static func openAIText(_ text: String) -> [String] {
+        [json(["type": "conversation.item.create", "item": ["type": "message", "role": "user", "content": [["type": "input_text", "text": text]]]]),
+         json(["type": "response.create"])]
     }
 
     /// One message per result, then the request to go on.
@@ -300,7 +312,7 @@ enum LiveVoiceWire {
         case "conversation.item.input_audio_transcription.completed":
             guard let text = object["transcript"] as? String else { return [] }
             return [.userText(text, id: object["item_id"] as? String, replaces: true)]
-        case "response.output_audio_transcript.delta":
+        case "response.output_audio_transcript.delta", "response.output_text.delta":
             guard let text = object["delta"] as? String, !text.isEmpty else { return [] }
             return [.modelText(text)]
         case "response.output_audio.delta":
@@ -340,9 +352,13 @@ public final class LiveVoiceSession: @unchecked Sendable {
         public var resumeHandle: String?
         /// OpenAI: the service's noise filter for this kind of microphone (none when nil).
         public var noiseReduction: LiveVoiceNoiseReduction?
+        /// A written conversation: OpenAI answers in text alone. Gemini's
+        /// live models only speak; their words are read from the transcript.
+        public var textOnly: Bool
 
-        public init(provider: LiveVoiceProvider, model: String, apiKey: String, transcriptionModel: String?, endpoint: String? = nil, instruction: String, tools: [LiveVoiceTool], resumeHandle: String? = nil, noiseReduction: LiveVoiceNoiseReduction? = nil) {
+        public init(provider: LiveVoiceProvider, model: String, apiKey: String, transcriptionModel: String?, endpoint: String? = nil, instruction: String, tools: [LiveVoiceTool], resumeHandle: String? = nil, noiseReduction: LiveVoiceNoiseReduction? = nil, textOnly: Bool = false) {
             self.noiseReduction = noiseReduction
+            self.textOnly = textOnly
             self.provider = provider
             self.model = model
             self.apiKey = apiKey
@@ -406,7 +422,7 @@ public final class LiveVoiceSession: @unchecked Sendable {
         case .gemini:
             outgoing.yield(LiveVoiceWire.geminiSetup(model: configuration.model, instruction: configuration.instruction, tools: configuration.tools, resumeHandle: configuration.resumeHandle))
         case .openai, .azure:
-            outgoing.yield(LiveVoiceWire.openAISetup(instruction: configuration.instruction, tools: configuration.tools, transcriptionModel: configuration.transcriptionModel ?? "", noiseReduction: configuration.noiseReduction))
+            outgoing.yield(LiveVoiceWire.openAISetup(instruction: configuration.instruction, tools: configuration.tools, transcriptionModel: configuration.transcriptionModel ?? "", noiseReduction: configuration.noiseReduction, textOnly: configuration.textOnly))
         }
         let task = self.task
         let outgoingStream = self.outgoingStream
@@ -415,6 +431,9 @@ public final class LiveVoiceSession: @unchecked Sendable {
                 do {
                     try await task.send(.string(message))
                 } catch {
+                    // A connection that died unnoticed (the app was suspended):
+                    // closing it makes the reading end too, so the loss is told.
+                    task.cancel(with: .abnormalClosure, reason: nil)
                     break
                 }
             }
@@ -476,6 +495,19 @@ public final class LiveVoiceSession: @unchecked Sendable {
         outgoing.yield(configuration.provider.speaksOpenAI ? LiveVoiceWire.openAIAudio(pcm) : LiveVoiceWire.geminiAudio(pcm))
     }
 
+    /// A typed message from the user.
+    public func send(text: String) {
+        guard lock.withLock({ ready && !closed }), !text.isEmpty else {
+            return
+        }
+        switch configuration.provider {
+        case .gemini:
+            outgoing.yield(LiveVoiceWire.geminiText(text))
+        case .openai, .azure:
+            LiveVoiceWire.openAIText(text).forEach { outgoing.yield($0) }
+        }
+    }
+
     public func send(toolResults results: [(call: LiveVoiceToolCall, output: String)]) {
         switch configuration.provider {
         case .gemini:
@@ -492,6 +524,43 @@ public final class LiveVoiceSession: @unchecked Sendable {
             return
         }
         outgoing.yield(LiveVoiceWire.openAITruncate(item: item, playedMilliseconds: playedMilliseconds))
+    }
+
+    /// The connection is lost without being asked to close (for trials of
+    /// what follows a loss).
+    func lose() {
+        task.cancel(with: .abnormalClosure, reason: nil)
+    }
+
+    /// Asks the service for a sign of life; with none in `seconds` the
+    /// connection is taken as lost (a suspended app's connection can die
+    /// without a word).
+    public func check(seconds: Double = 5) {
+        guard lock.withLock({ !closed }) else {
+            return
+        }
+        let answered = Answered()
+        let task = self.task
+        task.sendPing { error in
+            if error == nil {
+                answered.set()
+            } else {
+                task.cancel(with: .abnormalClosure, reason: nil)
+            }
+        }
+        Task {
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            if !answered.value {
+                task.cancel(with: .abnormalClosure, reason: nil)
+            }
+        }
+    }
+
+    private final class Answered: @unchecked Sendable {
+        private let lock = NSLock()
+        private var answered = false
+        var value: Bool { lock.withLock { answered } }
+        func set() { lock.withLock { answered = true } }
     }
 
     public func close() {

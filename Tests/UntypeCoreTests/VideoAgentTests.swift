@@ -339,3 +339,30 @@ Write to someone@example.com or see https://example.com/watch?v=notyoutube1 for 
     #expect(model.standing(beta) == .muted)
     #expect(model.standing(VideoChannel(id: "UCcccccccccccccccccccccc", name: "Gamma")) == .new)
 }
+
+// The order of the followed channels is the user's priority (FR-104).
+@Test func theFollowedChannelsKeepTheOrderTheUserGives() async throws {
+    var channels = VideoChannels()
+    let gamma = VideoChannel(id: "UCcccccccccccccccccccccc", name: "Gamma")
+    [alpha, beta, gamma].forEach { channels.follow($0) }
+    channels.move(gamma.id, to: 1)
+    #expect(channels.following.map(\.name) == ["Gamma", "Alpha Talks", "Beta Lab"])
+    channels.move(gamma.id, to: 99)
+    #expect(channels.following.map(\.name) == ["Alpha Talks", "Beta Lab", "Gamma"])
+    // As a list moves its rows: the first two after the third.
+    channels.move(fromOffsets: IndexSet([0, 1]), toOffset: 3)
+    #expect(channels.following.map(\.name) == ["Gamma", "Alpha Talks", "Beta Lab"])
+    #expect(channels.rank(beta.id) == 2)
+    #expect(channels.rank("UCnobody") == nil)
+
+    let folder = try library()
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let agent = try tools(folder)
+    try VideoChannels.update(folder) { saved in [alpha, beta, gamma].forEach { saved.follow($0) } }
+    let moved = object(await agent.run(name: "move_channel", arguments: #"{"channel":"Gamma","place":1}"#))
+    #expect(moved["done"] as? String == "Gamma is now number 1 of 3.")
+    #expect(object(await agent.run(name: "list_channels", arguments: "{}"))["following"] as? [String] == ["Gamma", "Alpha Talks", "Beta Lab"])
+    #expect(object(await agent.run(name: "move_channel", arguments: #"{"channel":"Gamma"}"#))["error"] != nil)
+    try VideoChannels.update(folder) { $0.mute(beta) }
+    #expect((object(await agent.run(name: "move_channel", arguments: #"{"channel":"Beta Lab","place":1}"#))["error"] as? String)?.contains("not followed") == true)
+}

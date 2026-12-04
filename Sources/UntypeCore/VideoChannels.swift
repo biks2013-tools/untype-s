@@ -53,6 +53,28 @@ public struct VideoChannels: Codable, Sendable, Equatable {
         muted.removeAll { $0.id == id }
     }
 
+    /// Puts a followed channel at a place in the order (1 is the first):
+    /// the order is the user's priority (FR-104). Out of range goes to an end.
+    public mutating func move(_ id: String, to place: Int) {
+        guard let index = following.firstIndex(where: { $0.id == id }) else { return }
+        let channel = following.remove(at: index)
+        following.insert(channel, at: min(max(place - 1, 0), following.count))
+    }
+
+    /// The followed channels moved as a list moves its rows.
+    public mutating func move(fromOffsets source: IndexSet, toOffset destination: Int) {
+        let moving = source.sorted().map { following[$0] }
+        let before = source.filter { $0 < destination }.count
+        for index in source.sorted(by: >) { following.remove(at: index) }
+        following.insert(contentsOf: moving, at: min(destination - before, following.count))
+    }
+
+    /// A followed channel's place in the order (0 is the first); nil when it is not followed.
+    public func rank(_ id: String?) -> Int? {
+        guard let id else { return nil }
+        return following.firstIndex { $0.id == id }
+    }
+
     public mutating func addTopic(_ topic: String) {
         let trimmed = topic.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !topics.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) else { return }
@@ -327,6 +349,38 @@ public final class VideoChannelsModel: ObservableObject {
         defer { done?() }
         do {
             channels = try VideoChannels.load(library)
+            sites = try WatchedSites.load(library).sites
+            problem = nil
+        } catch {
+            problem = error.localizedDescription
+        }
+    }
+
+    // MARK: Sites (FR-102)
+
+    /// The followed web sites.
+    @Published public private(set) var sites: [WatchedSite] = []
+
+    /// Follows the site at an address (its articles' page or its feed).
+    public func followSite(_ text: String) async {
+        working = true
+        defer { working = false }
+        do {
+            let site = try await SiteReader.discover(text)
+            let done = access?()
+            defer { done?() }
+            sites = try WatchedSites.update(library) { $0.follow(site) }.sites
+            problem = nil
+        } catch {
+            problem = error.localizedDescription
+        }
+    }
+
+    public func forgetSite(_ site: WatchedSite) {
+        let done = access?()
+        defer { done?() }
+        do {
+            sites = try WatchedSites.update(library) { $0.remove(site.address) }.sites
             problem = nil
         } catch {
             problem = error.localizedDescription
@@ -402,6 +456,10 @@ public final class VideoChannelsModel: ObservableObject {
         chosen = []
     }
 
+    /// Changes the order of the followed channels (FR-104).
+    public func move(fromOffsets source: IndexSet, toOffset destination: Int) { change { $0.move(fromOffsets: source, toOffset: destination) } }
+    /// `place`: 1 is the first.
+    public func move(_ channel: VideoChannel, to place: Int) { change { $0.move(channel.id, to: place) } }
     public func follow(_ channel: VideoChannel) { change { $0.follow(channel) } }
     public func mute(_ channel: VideoChannel) { change { $0.mute(channel) } }
     public func forget(_ channel: VideoChannel) { change { $0.remove(channel.id) } }

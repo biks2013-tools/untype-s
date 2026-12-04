@@ -59,7 +59,7 @@ private let earlierRecord = VideoConversationRecord(provider: .gemini, model: "o
     #expect(!text.contains("turn 0 "))
     #expect(text.contains("its oldest part left out"))
     // The agent is told that its lists and transcripts are gone.
-    #expect(text.contains("open_video before you answer"))
+    #expect(text.contains("open_video or open_article before you answer"))
     let all = VideoConversationContext.earlier(Array(long.prefix(2)), started: Date(), agent: false, tokens: 10_000)
     #expect(!all.contains("left out"))
     #expect(!all.contains("open_video"))
@@ -147,4 +147,80 @@ private let earlierRecord = VideoConversationRecord(provider: .gemini, model: "o
         return
     }
     #expect(reason.contains("Azure endpoint"))
+}
+
+@Test func deletingAConversationRemovesItsFileAndTheAgentsCopies() throws {
+    let library = try temporaryFolder()
+    defer { try? FileManager.default.removeItem(at: library) }
+    let agent = VideoAgent.conversations(in: library)
+    let video = try VideoDigestFolder(url: library.appendingPathComponent("A video recording-2026-12-01-08-00", isDirectory: true))
+    let other = try VideoDigestFolder(url: library.appendingPathComponent("Another video recording-2026-12-01-09-00", isDirectory: true))
+    var record = earlierRecord
+    record.videos = ["A video recording-2026-12-01-08-00", "A video that is gone recording-2026-11-01-08-00"]
+    let data = try VideoDigestInbox.encoder.encode(record)
+    for folder in [agent, video.conversations, other.conversations] {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try data.write(to: folder.appendingPathComponent("20261201-080000.json"))
+    }
+    // A document written from it, and another conversation: both stay.
+    try Data("<html>".utf8).write(to: agent.appendingPathComponent("20261201-080000-document-1.html"))
+    try data.write(to: agent.appendingPathComponent("20261130-080000.json"))
+
+    // From a video's own list: that file only.
+    let copy = try #require(VideoConversationRecord.all(in: other.conversations).first)
+    #expect(try VideoConversationRecord.delete(copy) == 1)
+    #expect(VideoConversationRecord.all(in: other.conversations).isEmpty)
+    #expect(VideoConversationRecord.all(in: agent).count == 2)
+
+    // From the agent's list: the file and the copies with the videos it opened.
+    let saved = try #require(VideoConversationRecord.all(in: agent).first { $0.file.lastPathComponent == "20261201-080000.json" })
+    #expect(try VideoConversationRecord.delete(saved, copiesIn: library) == 2)
+    #expect(VideoConversationRecord.all(in: agent).map(\.file.lastPathComponent) == ["20261130-080000.json"])
+    #expect(VideoConversationRecord.all(in: video.conversations).isEmpty)
+    #expect(VideoConversationRecord.documents(in: agent).count == 1)
+    // Gone already: said, not hidden.
+    #expect(throws: (any Error).self) { try VideoConversationRecord.delete(saved, copiesIn: library) }
+}
+
+@Test func deletingADocumentRemovesItsPageItsWordFileAndTheAgentsCopies() throws {
+    let library = try temporaryFolder()
+    defer { try? FileManager.default.removeItem(at: library) }
+    let agent = VideoAgent.conversations(in: library)
+    let video = try VideoDigestFolder(url: library.appendingPathComponent("A video recording-2026-12-01-08-00", isDirectory: true))
+    for folder in [agent, video.conversations] {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for name in ["20261201-080000-document-1.html", "20261201-080000-document-1.docx", "20261201-080000-document-2.html", "20261201-080000.json"] {
+            try Data("x".utf8).write(to: folder.appendingPathComponent(name))
+        }
+    }
+    // From a video's own list: its page and Word file only.
+    #expect(try VideoConversationRecord.deleteDocument(video.conversations.appendingPathComponent("20261201-080000-document-2.html")) == 1)
+    #expect(VideoConversationRecord.documents(in: agent).count == 2)
+    // From the agent's list: the copies with the videos too; the conversation stays.
+    #expect(try VideoConversationRecord.deleteDocument(agent.appendingPathComponent("20261201-080000-document-1.html"), copiesIn: library) == 4)
+    #expect(VideoConversationRecord.documents(in: agent).map(\.lastPathComponent) == ["20261201-080000-document-2.html"])
+    #expect(VideoConversationRecord.documents(in: video.conversations).isEmpty)
+    #expect(FileManager.default.fileExists(atPath: agent.appendingPathComponent("20261201-080000.json").path))
+}
+
+// A written conversation (FR-101).
+@MainActor @Test func aWrittenConversationTellsTheModelSoAndKeepsWhatWasSaid() throws {
+    let kept = try temporaryFolder()
+    let search = WebSearchTool(apiKey: "s", settings: try WebSearchSettings(results: 3, contents: 1, characters: 1_000))
+    let spoken = VideoConversation(title: "A video", instruction: "BASE", toolbox: search, search: search, keptIn: kept, settings: try settings(), audio: LiveVoiceFileAudio())
+    #expect(!spoken.typed)
+    #expect(spoken.instruction == "BASE")
+
+    let earlierFile = kept.appendingPathComponent("2026-01-02-03-04-05.json")
+    let written = VideoConversation(title: "A video", instruction: "BASE", toolbox: search, search: search, keptIn: kept, settings: try settings(), audio: LiveVoiceNoAudio(), continuing: .init(file: earlierFile, record: earlierRecord), typed: true)
+    #expect(written.typed)
+    // The note on writing comes after the base and before what was said earlier.
+    let note = try #require(written.instruction.range(of: "THIS CONVERSATION IS WRITTEN"))
+    let earlier = try #require(written.instruction.range(of: "EARLIER IN THIS CONVERSATION"))
+    #expect(written.instruction.hasPrefix("BASE\n"))
+    #expect(note.lowerBound < earlier.lowerBound)
+    #expect(written.instruction.contains("User: What is the release about?"))
+    // Nothing is sent before a conversation is started.
+    written.send("hello")
+    #expect(written.turns.count == earlierRecord.turns.count)
 }

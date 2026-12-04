@@ -93,3 +93,36 @@ private func isSilent(_ data: Data) -> Bool {
     let near = input(LiveVoiceWire.openAISetup(instruction: "", tools: [], transcriptionModel: "t", noiseReduction: .nearField))
     #expect((near?["noise_reduction"] as? [String: Any])?["type"] as? String == "near_field")
 }
+
+// A written conversation (FR-101).
+
+private func parsed(_ text: String) -> [String: Any] {
+    ((try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any]) ?? [:]
+}
+
+@Test func aTypedMessageIsAUserTurnTheModelAnswers() {
+    let openAI = LiveVoiceWire.openAIText("Γεια").map(parsed)
+    #expect(openAI.count == 2)
+    let item = openAI[0]["item"] as? [String: Any]
+    #expect(openAI[0]["type"] as? String == "conversation.item.create")
+    #expect(item?["role"] as? String == "user")
+    #expect((item?["content"] as? [[String: Any]])?.first?["type"] as? String == "input_text")
+    #expect((item?["content"] as? [[String: Any]])?.first?["text"] as? String == "Γεια")
+    #expect(openAI[1]["type"] as? String == "response.create")
+
+    let content = parsed(LiveVoiceWire.geminiText("Γεια"))["clientContent"] as? [String: Any]
+    let turn = (content?["turns"] as? [[String: Any]])?.first
+    #expect(content?["turnComplete"] as? Bool == true)
+    #expect(turn?["role"] as? String == "user")
+    #expect((turn?["parts"] as? [[String: Any]])?.first?["text"] as? String == "Γεια")
+}
+
+@Test func openAIAnswersInTextOnlyWhenTheConversationIsWritten() {
+    func modalities(_ text: String) -> [String]? {
+        (parsed(text)["session"] as? [String: Any])?["output_modalities"] as? [String]
+    }
+    #expect(modalities(LiveVoiceWire.openAISetup(instruction: "", tools: [], transcriptionModel: "t")) == ["audio"])
+    #expect(modalities(LiveVoiceWire.openAISetup(instruction: "", tools: [], transcriptionModel: "t", textOnly: true)) == ["text"])
+    let piece = #"{"type":"response.output_text.delta","delta":"Καλη"}"#
+    #expect(LiveVoiceWire.openAIEvents(Data(piece.utf8)) == [.modelText("Καλη")])
+}

@@ -14,6 +14,11 @@ final class VideoTalkPhone: ObservableObject {
     /// A conversation is going on somewhere in the app (the microphone is taken).
     static private(set) var isActive = false
 
+    /// The conversation in progress is written (FR-101): no microphone, no sound.
+    @Published private(set) var typed = false
+    /// Time to finish what is on its way when a written conversation leaves the screen.
+    private var away: UIBackgroundTaskIdentifier = .invalid
+
     private var library: URL?
     private var access = false
     private var watching: AnyCancellable?
@@ -39,13 +44,45 @@ final class VideoTalkPhone: ObservableObject {
         earlierDocuments = folder.map(VideoConversationRecord.documents(in:)) ?? []
     }
 
+    /// Deletes a saved conversation (the agent's: also the copies kept with
+    /// the videos it opened). The documents written from it stay.
+    func delete(_ saved: VideoConversationRecord.Saved, entry: VideoDigestEntry?, library: URL?) {
+        let access = library?.startAccessingSecurityScopedResource() ?? false
+        defer { if access { library?.stopAccessingSecurityScopedResource() } }
+        do {
+            let removed = try VideoConversationRecord.delete(saved, copiesIn: entry == nil ? library : nil)
+            DictationEngine.log.notice("video talk: a saved conversation was deleted, \(removed) files")
+            problem = nil
+        } catch {
+            problem = "The conversation could not be deleted: \(error.localizedDescription)"
+        }
+        loadEarlier(entry, library: library)
+    }
+
+    /// Deletes a written document (FR-103): the agent's also loses its
+    /// copies kept with the videos. The conversation stays.
+    func deleteDocument(_ file: URL, entry: VideoDigestEntry?, library: URL?) {
+        let access = library?.startAccessingSecurityScopedResource() ?? false
+        defer { if access { library?.stopAccessingSecurityScopedResource() } }
+        do {
+            let removed = try VideoConversationRecord.deleteDocument(file, copiesIn: entry == nil ? library : nil)
+            DictationEngine.log.notice("video talk: a document was deleted, \(removed) files")
+            problem = nil
+        } catch {
+            problem = "The document could not be deleted: \(error.localizedDescription)"
+        }
+        document = nil
+        loadEarlier(entry, library: library)
+    }
+
     /// `entry` nil: the video agent (FR-91), which transcribes through `videos`.
     /// `continuing`: an earlier conversation to go on from (FR-95).
-    func start(_ entry: VideoDigestEntry?, library: URL?, settings: AppSettings, videos: VideoDigestPhone, continuing: VideoConversationRecord.Saved? = nil) {
+    /// `screen`: the phone's contacts and screen, for the agent (plan-088).
+    func start(_ entry: VideoDigestEntry?, library: URL?, settings: AppSettings, videos: VideoDigestPhone, continuing: VideoConversationRecord.Saved? = nil, screen: PhoneScreen? = nil, typed: Bool = false) {
         guard !isTalking else { return }
         problem = nil
         // During a call iOS gives the microphone to the call alone.
-        guard !PhoneCall.isActive else {
+        guard typed || !PhoneCall.isActive else {
             problem = "A call is in progress: the microphone belongs to it."
             return
         }
@@ -54,9 +91,17 @@ final class VideoTalkPhone: ObservableObject {
             release()
             self.library = library
             access = library?.startAccessingSecurityScopedResource() ?? false
-            let audio = LiveVoicePhoneAudio()
-            audio.onLevel = { [weak self] level in
-                Task { @MainActor in self?.level = level }
+            let audio: LiveVoiceAudio
+            if typed {
+                audio = LiveVoiceNoAudio()
+            } else {
+                let phone = LiveVoicePhoneAudio()
+                phone.onLevel = { [weak self] level in
+                    Task { @MainActor in self?.level = level }
+                }
+                phone.onFilter = { line in DictationEngine.log.notice("\(line, privacy: .public)") }
+                phone.onNote = { line in DictationEngine.log.notice("\(line, privacy: .public)") }
+                audio = phone
             }
             // Without the model of Refine the conversation goes on, without the document tool.
             var documents: VideoConversationDocuments?
@@ -68,45 +113,88 @@ final class VideoTalkPhone: ObservableObject {
             }
             let conversation: VideoConversation
             if let entry {
-                conversation = try VideoConversation(folder: VideoDigestFolder(url: entry.folder), settings: talk, audio: audio, documents: documents, continuing: continuing)
+                conversation = try VideoConversation(folder: VideoDigestFolder(url: entry.folder), settings: talk, audio: audio, documents: documents, continuing: continuing, typed: typed)
             } else {
                 guard let library else {
                     throw AppError("Choose the videos folder first.")
                 }
                 conversation = VideoAgent.conversation(library: library, settings: talk, audio: audio, documents: documents, changed: {
-                    Task { @MainActor in videos.refresh() }
-                }, continuing: continuing, transcribe: { url in
+                    Task { @MainActor in
+                        videos.refresh()
+                        NotificationCenter.default.post(name: .untypeFollowedChanged, object: nil)
+                    }
+                }, continuing: continuing, phone: screen.map { PhoneTools(host: PhoneScreenHost(screen: $0)) }, typed: typed, transcribe: { url in
                     try await videos.transcribe(url, settings: settings)
                 })
             }
             conversation.onDemand = settings.talkOnDemand
             // Counts and times only (the core never logs what is said or searched).
             conversation.onEvent = { line in DictationEngine.log.notice("\(line, privacy: .public)") }
-            audio.onFilter = { line in DictationEngine.log.notice("\(line, privacy: .public)") }
-            audio.onNote = { line in DictationEngine.log.notice("\(line, privacy: .public)") }
             self.conversation = conversation
+            self.typed = typed
             // The buttons follow the conversation's state.
             watching = conversation.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
-            Self.isActive = true
-            UIApplication.shared.isIdleTimerDisabled = true
-            interruptions = NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: AVAudioSession.sharedInstance(), queue: .main) { [weak self] notification in
-                let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
-                guard raw == AVAudioSession.InterruptionType.began.rawValue else { return }
-                // A call or another app took the microphone.
-                Task { @MainActor in self?.end() }
+            // A written conversation takes no microphone: a call does not end it,
+            // and dictation and meetings stay free.
+            if !typed {
+                Self.isActive = true
+                UIApplication.shared.isIdleTimerDisabled = true
+                interruptions = NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: AVAudioSession.sharedInstance(), queue: .main) { [weak self] notification in
+                    let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+                    guard raw == AVAudioSession.InterruptionType.began.rawValue else { return }
+                    // A call or another app took the microphone.
+                    Task { @MainActor in self?.end() }
+                }
             }
-            Task { await conversation.start() }
+            Task {
+                // The permission questions come first: iOS asks them only of the app in front.
+                if entry == nil {
+                    await screen?.prepare()
+                }
+                await conversation.start()
+            }
         } catch {
             release()
             problem = error.localizedDescription
         }
     }
 
+    /// A written conversation has no sound to keep untype running in the
+    /// background: iOS gives about half a minute, enough for a tool's result
+    /// and the answer on their way. After that the connection is lost and
+    /// the conversation goes on in a new one at the return (the core's doing).
+    func left() {
+        guard typed, isTalking, away == .invalid else { return }
+        away = UIApplication.shared.beginBackgroundTask(withName: "written conversation") { [weak self] in
+            // Called on the main thread; the task must be ended before it returns.
+            MainActor.assumeIsolated { self?.returned() }
+        }
+    }
+
+    /// untype is on the screen again.
+    func back() {
+        returned()
+        if typed, isTalking {
+            // The connection may have died without a word while untype was suspended.
+            conversation?.checkConnection()
+        }
+    }
+
+    private func returned() {
+        guard away != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(away)
+        away = .invalid
+    }
+
     func end() {
         conversation?.end()
+        returned()
         level = 0
-        Self.isActive = false
-        UIApplication.shared.isIdleTimerDisabled = false
+        // A written conversation took neither (a meeting may be keeping the screen on).
+        if !typed {
+            Self.isActive = false
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
         if let interruptions {
             NotificationCenter.default.removeObserver(interruptions)
             self.interruptions = nil
@@ -140,7 +228,10 @@ struct WrittenDocument: Identifiable {
 private struct WrittenDocumentView: View {
     let document: WrittenDocument
     let library: URL?
+    /// Deletes it (FR-103).
+    let delete: () -> Void
     @Environment(\.dismiss) private var dismiss
+    @State private var deleting = false
 
     var body: some View {
         NavigationStack {
@@ -153,9 +244,23 @@ private struct WrittenDocumentView: View {
                         let docx = document.file.deletingPathExtension().appendingPathExtension("docx")
                         ShareLink(items: FileManager.default.fileExists(atPath: docx.path) ? [document.file, docx] : [document.file]) { Image(systemName: "square.and.arrow.up") }
                     }
+                    ToolbarItem(placement: .bottomBar) {
+                        Button(role: .destructive) { deleting = true } label: { Label("Delete", systemImage: "trash") }
+                    }
+                }
+                .confirmationDialog("Delete this document?", isPresented: $deleting, titleVisibility: .visible) {
+                    Button("Delete", role: .destructive) { delete() }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("Its Word file goes too. It cannot be brought back; the conversation it was written from stays.")
                 }
         }
     }
+}
+
+extension Notification.Name {
+    /// The agent changed the followed channels, topics or sites.
+    static let untypeFollowedChanged = Notification.Name("untype.followed-changed")
 }
 
 struct VideoTalkView: View {
@@ -165,11 +270,13 @@ struct VideoTalkView: View {
     @EnvironmentObject private var settings: AppSettings
     @EnvironmentObject private var videos: VideoDigestPhone
     @State private var reading: VideoConversationRecord.Saved?
+    @State private var deleting: VideoConversationRecord.Saved?
     @EnvironmentObject private var meetings: MeetingSession
     @EnvironmentObject private var engine: DictationEngine
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var talk = VideoTalkPhone()
+    @StateObject private var screen = PhoneScreen()
 
     var body: some View {
         NavigationStack {
@@ -183,13 +290,20 @@ struct VideoTalkView: View {
                 .pickerStyle(.segmented)
                 .disabled(talk.isTalking)
 
+                Picker("How", selection: $settings.talkTyped) {
+                    Label("Speak", systemImage: "waveform").tag(false)
+                    Label("Write", systemImage: "keyboard").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .disabled(talk.isTalking)
+
                 HStack(spacing: 12) {
                     if talk.isTalking {
                         Button(role: .destructive) { talk.end() } label: {
                             Label("End", systemImage: "stop.fill").frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)
-                        if let conversation = talk.conversation {
+                        if !talk.typed, let conversation = talk.conversation {
                             MuteButton(conversation: conversation)
                         }
                     } else {
@@ -204,7 +318,7 @@ struct VideoTalkView: View {
                             Button {
                                 begin(continuing: nil)
                             } label: {
-                                Label("New", systemImage: "waveform.and.mic")
+                                Label("New", systemImage: settings.talkTyped ? "keyboard" : "waveform.and.mic")
                             }
                             .buttonStyle(.bordered)
                             .disabled(settings.talkProvider == nil)
@@ -212,7 +326,7 @@ struct VideoTalkView: View {
                             Button {
                                 begin(continuing: nil)
                             } label: {
-                                Label("Talk", systemImage: "waveform.and.mic").frame(maxWidth: .infinity)
+                                Label(settings.talkTyped ? "Chat" : "Talk", systemImage: settings.talkTyped ? "keyboard" : "waveform.and.mic").frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.borderedProminent)
                             .disabled(settings.talkProvider == nil)
@@ -220,11 +334,13 @@ struct VideoTalkView: View {
                     }
                 }
 
-                Toggle("Open the microphone only when I tap Speak", isOn: $settings.talkOnDemand)
-                    .font(.footnote)
-                    .onChange(of: settings.talkOnDemand) { _, on in talk.conversation?.onDemand = on }
-                if talk.isTalking, settings.talkOnDemand, let conversation = talk.conversation {
-                    SpeakButton(conversation: conversation)
+                if !(talk.isTalking ? talk.typed : settings.talkTyped) {
+                    Toggle("Open the microphone only when I tap Speak", isOn: $settings.talkOnDemand)
+                        .font(.footnote)
+                        .onChange(of: settings.talkOnDemand) { _, on in talk.conversation?.onDemand = on }
+                    if talk.isTalking, settings.talkOnDemand, let conversation = talk.conversation {
+                        SpeakButton(conversation: conversation)
+                    }
                 }
 
                 DisclosureGroup("Web search") {
@@ -243,15 +359,19 @@ struct VideoTalkView: View {
                     HStack {
                         Text("\(reading.record.started.formatted(date: .abbreviated, time: .shortened)) · \(reading.record.provider.title)").font(.footnote).foregroundStyle(.secondary)
                         Spacer()
+                        Button("Delete", role: .destructive) { deleting = reading }.font(.footnote)
                         Button("Close") { self.reading = nil }.font(.footnote)
                     }
                     TurnList(turns: reading.record.turns, modelName: reading.record.provider.title)
                 } else if let conversation = talk.conversation {
                     TalkTurns(conversation: conversation, level: talk.level)
+                    if talk.isTalking {
+                        MessageField(conversation: conversation)
+                    }
                 } else {
                     Text(entry == nil
-                         ? "Ask for the new videos of the channels you follow and of your topics, have one transcribed and talk about it, or ask to follow or mute a channel. Speak when it says “Listening”. The conversation ends when you leave untype. Each minute is charged by the model's provider."
-                         : "The model gets this video's whole transcript and a web search. Speak when it says “Listening”; you can talk over it to interrupt. The conversation ends when you leave untype. Each minute is charged by the model's provider.")
+                         ? "Ask for the new videos of the channels you follow and of your topics, have one transcribed and talk about it, or ask to follow or mute a channel. You can also ask it to find a contact and show the card, to call a contact, or to open your conversation with a contact in Messages, WhatsApp or Teams (it cannot read your messages), and what is in your calendar. Speak when it says “Listening”, or choose Write to type your messages and read the answers, with no microphone and no sound. A spoken conversation goes on when you leave untype for another app, until you tap End; a written one waits and goes on when you come back. The model's provider charges for it."
+                         : "The model gets this video's whole transcript and a web search. Speak when it says “Listening”; you can talk over it to interrupt. Or choose Write to type your messages and read the answers, with no microphone and no sound. A spoken conversation goes on when you leave untype for another app, until you tap End; a written one waits and goes on when you come back. The model's provider charges for it.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -285,18 +405,60 @@ struct VideoTalkView: View {
                 }
             }
         }
-        // No open microphone to a paid service once the sheet or the app is left.
+        // No open microphone to a paid service once the sheet is left. In
+        // another app the conversation goes on (plan-088), until End.
         .onDisappear { talk.end() }
         .onAppear { talk.loadEarlier(entry, library: library) }
         .sheet(item: $talk.document) { document in
-            WrittenDocumentView(document: document, library: library)
+            WrittenDocumentView(document: document, library: library) {
+                talk.deleteDocument(document.file, entry: entry, library: library)
+            }
+        }
+        .confirmationDialog("Delete this conversation?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), titleVisibility: .visible) {
+            Button("Delete", role: .destructive) {
+                if let deleting {
+                    talk.delete(deleting, entry: entry, library: library)
+                    reading = nil
+                }
+                deleting = nil
+            }
+            Button("Cancel", role: .cancel) { deleting = nil }
+        } message: {
+            Text("It cannot be brought back. Documents written from it are kept.")
+        }
+        .sheet(item: $screen.eventCard) { card in
+            EventCardView(event: card.event) { screen.eventCard = nil }
+                .ignoresSafeArea()
+        }
+        .sheet(item: $screen.card) { card in
+            ContactCardView(contact: card.contact) { screen.card = nil }
+                .ignoresSafeArea()
+        }
+        // The agent brought the followed channels, topics and sites (FR-102).
+        .sheet(isPresented: $screen.followedShown) {
+            if let library {
+                ChannelsView(model: VideoChannelsModel(library: library) {
+                    let access = library.startAccessingSecurityScopedResource()
+                    return { if access { library.stopAccessingSecurityScopedResource() } }
+                })
+            }
         }
         .onChange(of: talk.isTalking) { _, talking in
-            if !talking { talk.loadEarlier(entry, library: library) }
+            if !talking {
+                talk.loadEarlier(entry, library: library)
+                screen.clear()
+            }
         }
         .onChange(of: scenePhase) { _, phase in
+            guard talk.isTalking else { return }
             if phase == .background {
-                talk.end()
+                DictationEngine.log.notice("video talk: untype left the screen, the \(talk.typed ? "written conversation waits for the return" : "conversation goes on", privacy: .public)")
+                talk.left()
+            } else if phase == .active {
+                DictationEngine.log.notice("video talk: untype is on the screen")
+                talk.back()
+                // What the agent was asked to show while untype was away.
+                screen.resume()
             }
         }
         .interactiveDismissDisabled(talk.isTalking)
@@ -304,11 +466,11 @@ struct VideoTalkView: View {
 
     /// Starts a conversation: a new one, or the one being read, continued.
     private func begin(continuing: VideoConversationRecord.Saved?) {
-        if meetings.isActive || engine.isBusy {
+        if !settings.talkTyped, meetings.isActive || engine.isBusy {
             talk.problem = "Finish the dictation or the meeting first: they use the microphone."
         } else {
             reading = nil
-            talk.start(entry, library: library, settings: settings, videos: videos, continuing: continuing)
+            talk.start(entry, library: library, settings: settings, videos: videos, continuing: continuing, screen: screen, typed: settings.talkTyped)
         }
     }
 
@@ -341,6 +503,35 @@ private struct SpeakButton: View {
     }
 }
 
+/// A typed message to the model, in a written or a spoken conversation.
+private struct MessageField: View {
+    @ObservedObject var conversation: VideoConversation
+    @State private var text = ""
+    @FocusState private var focused: Bool
+
+    private var ready: Bool {
+        conversation.state == .listening && !conversation.busy
+    }
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            TextField("Message", text: $text, axis: .vertical)
+                .lineLimit(1...5)
+                .textFieldStyle(.roundedBorder)
+                .focused($focused)
+            Button {
+                conversation.send(text)
+                text = ""
+            } label: {
+                Image(systemName: "arrow.up.circle.fill").font(.title)
+            }
+            .disabled(!ready || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .accessibilityLabel("Send")
+        }
+        .onAppear { focused = conversation.typed }
+    }
+}
+
 private struct MuteButton: View {
     @ObservedObject var conversation: VideoConversation
 
@@ -362,7 +553,7 @@ private struct TalkTurns: View {
             HStack(spacing: 8) {
                 Circle().fill(color).frame(width: 9, height: 9)
                 Text(status).font(.footnote)
-                if conversation.state == .listening, !conversation.muted {
+                if conversation.state == .listening, !conversation.muted, !conversation.typed {
                     ProgressView(value: Double(min(1, level * 1.6))).frame(width: 80)
                 }
                 Spacer()
@@ -379,6 +570,7 @@ private struct TalkTurns: View {
         case .idle: return ""
         case .connecting: return "Connecting…"
         case .listening:
+            if conversation.typed { return conversation.busy ? "Answering…" : "Write your message" }
             if conversation.muted { return "Muted" }
             if conversation.onDemand { return conversation.speaking ? "Listening to you: tap Send when done" : "Microphone closed: tap Speak" }
             return "Listening"
@@ -388,7 +580,7 @@ private struct TalkTurns: View {
 
     private var color: Color {
         switch conversation.state {
-        case .listening: return conversation.muted ? .orange : .green
+        case .listening: return conversation.muted && !conversation.typed ? .orange : .green
         case .connecting: return .yellow
         default: return .secondary
         }

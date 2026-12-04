@@ -409,13 +409,17 @@ extension UntypeCommand {
     }
 
     static let videoAgentUsage = """
-    usage: untype video-agent --llm-provider <provider> --llm-model <model> [--provider gemini|openai|azure] [--library <folder>] [--audio-file <file>]…
+    usage: untype video-agent --llm-provider <provider> --llm-model <model> [--provider gemini|openai|azure] [--library <folder>] [--audio-file <file>]… [--text <message>]… [--aloud] [--lose-connection [--busy]]
 
     The video agent by voice: new videos of the followed channels and of the topics, a chosen video made ready
     and talked about, followed and muted channels, web search. Press Return to end.
     Settings: those of untype video-talk and of untype video-digest (the library; the model of the digest's pipeline).
     --library: another library folder than UNTYPE_VIDEO_LIBRARY (for trials).
     --audio-file: recorded requests (PCM16 mono, 24 kHz) in place of the microphone, each sent when the one before is answered.
+    --text: a written conversation (no microphone, nothing spoken): each message is sent when the one before is answered.
+    --aloud: with --text, the messages are typed in a spoken conversation (the answers are spoken; no microphone here).
+    --lose-connection: with --text, breaks the connection after the first answer (a trial of going on in a new one);
+      with --busy, during the first message's tool call.
 
     """
 
@@ -424,6 +428,10 @@ extension UntypeCommand {
         var provider: LiveVoiceProvider?
         var libraryPath: String?
         var audioFiles: [String] = []
+        var messages: [String] = []
+        var loseConnection = false
+        var loseBusy = false
+        var aloud = false
         var llmArguments = ["--refine"]
         var index = 0
         func value() -> String? {
@@ -440,6 +448,10 @@ extension UntypeCommand {
                 provider = given
             case "--library": libraryPath = value()
             case "--audio-file": if let file = value() { audioFiles.append(file) }
+            case "--text": if let message = value() { messages.append(message) }
+            case "--lose-connection": loseConnection = true
+            case "--busy": loseBusy = true
+            case "--aloud": aloud = true
             case "--llm-provider", "--llm-model":
                 let flag = argv[index]
                 if let given = value() { llmArguments += [flag, given] }
@@ -449,7 +461,7 @@ extension UntypeCommand {
             }
             index += 1
         }
-        guard llmArguments.contains("--llm-provider"), llmArguments.contains("--llm-model") else {
+        guard llmArguments.contains("--llm-provider"), llmArguments.contains("--llm-model"), messages.isEmpty || audioFiles.isEmpty else {
             stderr.write(Self.videoAgentUsage)
             return ExitCode.configuration.rawValue
         }
@@ -469,17 +481,48 @@ extension UntypeCommand {
             )
             let recordings = try audioFiles.map { try Data(contentsOf: URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath)) }
             let fileAudio = recordings.isEmpty ? nil : LiveVoiceFileAudio()
-            let audio: LiveVoiceAudio = fileAudio ?? LiveVoiceMacAudio()
+            let typed = !messages.isEmpty && !aloud
+            let audio: LiveVoiceAudio
+            if !messages.isEmpty {
+                audio = LiveVoiceNoAudio()
+            } else if let fileAudio {
+                audio = fileAudio
+            } else {
+                audio = LiveVoiceMacAudio()
+            }
             let conversation = await MainActor.run {
                 let documents = VideoConversationDocuments(llm: { config.llm }, docx: { true }, written: { file in FileHandle.standardError.write(Data("… document: \(file.path)\n".utf8)) })
-                let conversation = VideoAgent.conversation(library: library, settings: settings, audio: audio, documents: documents) { url in
+                let conversation = VideoAgent.conversation(library: library, settings: settings, audio: audio, documents: documents, typed: typed) { url in
                     try await pipeline.transcribe(VideoDigestRequest(url: url, language: nil, docx: false, output: .digest), library: library, progress: { _ in }).url
                 }
                 conversation.onEvent = { line in FileHandle.standardError.write(Data("… \(line)\n".utf8)) }
                 return conversation
             }
             await conversation.start()
-            if let fileAudio {
+            if !messages.isEmpty {
+                for message in messages {
+                    let sent = Date()
+                    await MainActor.run { conversation.send(message) }
+                    if loseConnection, loseBusy {
+                        loseConnection = false
+                        for _ in 0..<200 {
+                            try await Task.sleep(nanoseconds: 50_000_000)
+                            if await MainActor.run(body: { conversation.turns.last?.role == .tool }) { break }
+                        }
+                        await MainActor.run { conversation.loseConnection() }
+                    }
+                    // Until it is answered: nothing in progress for 2 s.
+                    for _ in 0..<360 {
+                        try await Task.sleep(nanoseconds: 500_000_000)
+                        let (quiet, ended) = await MainActor.run { (conversation.quietSince, conversation.state != .listening && conversation.state != .connecting) }
+                        if ended || (quiet.map { $0 > sent && Date().timeIntervalSince($0) > 2 } ?? false) { break }
+                    }
+                    if loseConnection {
+                        loseConnection = false
+                        await MainActor.run { conversation.loseConnection() }
+                    }
+                }
+            } else if let fileAudio {
                 for recording in recordings {
                     let sent = Date()
                     fileAudio.say(recording)

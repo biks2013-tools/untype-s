@@ -180,6 +180,17 @@ public final class WebSearchTool: LiveVoiceToolbox, @unchecked Sendable {
         return ["url": address, "content": content]
     }
 
+    /// The text of one page that the user chose elsewhere (an article of a
+    /// followed site, FR-102), whole: the caller cuts it.
+    public func read(_ address: String) async throws -> String {
+        let answer = try await call("extract", ["urls": [address]])
+        guard let text = (answer["results"] as? [[String: Any]])?.first?["raw_content"] as? String,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw VideoDigestError.source("The article could not be read.")
+        }
+        return text
+    }
+
     /// The page text of each address that could be read, cut at `characters`.
     private func contents(_ addresses: [String], characters: Int) async throws -> [String: String] {
         guard !addresses.isEmpty else {

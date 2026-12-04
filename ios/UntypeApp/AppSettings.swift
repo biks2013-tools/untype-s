@@ -94,6 +94,8 @@ final class AppSettings: ObservableObject {
     @AppStorage("talk.azureTranscription") var talkAzureTranscription = ""
     /// The microphone opens only on "Speak" (for places where others talk).
     @AppStorage("talk.onDemand") var talkOnDemand = false
+    /// The conversation is written: no microphone, nothing spoken (FR-101).
+    @AppStorage("talk.typed") var talkTyped = false
     /// Numbers as typed; empty until the user gives one.
     @AppStorage("talk.search.results") var searchResults = ""
     @AppStorage("talk.search.contents") var searchContents = ""
