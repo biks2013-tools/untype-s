@@ -276,6 +276,34 @@ import Testing
     #expect(!FocusedInputHelperMain.isBrowserBundleIdentifier("com.apple.TextEdit"))
 }
 
+@Test func virtualMachinesAndRemoteDesktopsAreKeystrokeForwarding() {
+    // Parallels' VM window, and a Windows app in Coherence mode.
+    #expect(KeystrokeForwardingApps.contains(bundleIdentifier: "com.parallels.desktop.console"))
+    #expect(KeystrokeForwardingApps.contains(bundleIdentifier: "com.parallels.winapp.0a1b2c3d"))
+    #expect(KeystrokeForwardingApps.contains(bundleIdentifier: "com.vmware.fusion"))
+    #expect(KeystrokeForwardingApps.contains(bundleIdentifier: "com.utmapp.UTM"))
+    #expect(KeystrokeForwardingApps.contains(bundleIdentifier: "org.virtualbox.app.VirtualBoxVM"))
+    #expect(KeystrokeForwardingApps.contains(bundleIdentifier: "com.microsoft.rdc.macos"))
+    #expect(KeystrokeForwardingApps.contains(bundleIdentifier: "com.apple.ScreenSharing"))
+    #expect(!KeystrokeForwardingApps.contains(bundleIdentifier: "com.apple.TextEdit"))
+    #expect(!KeystrokeForwardingApps.contains(bundleIdentifier: "com.google.Chrome"))
+    #expect(!KeystrokeForwardingApps.contains(bundleIdentifier: nil))
+}
+
+@Test func aPasteIntoAVirtualMachineIsLoggedWithItsKind() throws {
+    let result = try FocusedInputDelivery.parseHelperResult(
+        #"{"ok":true,"method":"paste-keycode","clipboard_restored":true,"target_kind":"keystroke-forwarding"}"# + "\n"
+    )
+    #expect(result.targetKind == KeystrokeForwardingApps.targetKind)
+    let logged = ReleaseLatencyFocusedInput.from(result)
+    let json = String(decoding: try JSONEncoder().encode(logged), as: UTF8.self)
+    #expect(json.contains(#""target_kind":"keystroke-forwarding""#))
+    #expect(json.contains(#""method":"paste-keycode""#))
+    // Any other app: no kind is written.
+    let other = ReleaseLatencyFocusedInput.from(.success(method: "ax-value"))
+    #expect(!String(decoding: try JSONEncoder().encode(other), as: UTF8.self).contains("target_kind"))
+}
+
 @Test func macOSClipboardWriterUsesInjectedWriterWithoutReadingArguments() async throws {
     final class Capture: @unchecked Sendable {
         var text: String?

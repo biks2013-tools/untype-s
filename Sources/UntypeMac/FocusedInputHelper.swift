@@ -37,6 +37,11 @@ public enum FocusedInputHelperMain {
     private static let unicodeInterCharacterDelaySeconds: TimeInterval = 0.006
     private static let unicodePostDeliveryDelaySeconds: TimeInterval = 0.20
     private static let pasteboardRestoreDelaySeconds: TimeInterval = 0.80
+    /// A virtual machine copies the Mac's clipboard to its own after a
+    /// moment: Command-V waits for that copy, and the Mac's clipboard is
+    /// given back only once the other side has pasted (FR-106).
+    private static let forwardedPasteSettleSeconds: TimeInterval = 0.50
+    private static let forwardedPasteRestoreDelaySeconds: TimeInterval = 2.50
 
     public static func run(arguments: [String], inputData: Data) -> FocusedInputHelperRunResult {
         do {
@@ -135,6 +140,15 @@ public enum FocusedInputHelperMain {
     private static func deliverAuto(_ text: String) throws -> FocusedInputDeliveryResult {
         Thread.sleep(forTimeInterval: hotkeySettleDelaySeconds)
         try requireAccessibility()
+
+        if KeystrokeForwardingApps.contains(bundleIdentifier: NSWorkspace.shared.frontmostApplication?.bundleIdentifier) {
+            // A virtual machine or remote desktop: only Command-V and the
+            // shared clipboard reach the other side. Typed Unicode keystrokes
+            // would arrive as one repeated key, so there is no fallback.
+            fputs("virtual machine or remote desktop in front; using paste-keycode.\n", stderr)
+            return try pasteWithKeyCode(text, settle: forwardedPasteSettleSeconds, restoreAfter: forwardedPasteRestoreDelaySeconds)
+                .withTargetKind(KeystrokeForwardingApps.targetKind)
+        }
 
         if let element = try? focusedElement(), isBrowserTarget(element) {
             fputs("browser focused element detected; trying paste-keycode.\n", stderr)
@@ -356,7 +370,7 @@ public enum FocusedInputHelperMain {
         return .success(method: "unicode-events")
     }
 
-    private static func pasteWithKeyCode(_ text: String) throws -> FocusedInputDeliveryResult {
+    private static func pasteWithKeyCode(_ text: String, settle: TimeInterval = 0, restoreAfter: TimeInterval = pasteboardRestoreDelaySeconds) throws -> FocusedInputDeliveryResult {
         try requireAccessibility()
         let pasteboard = NSPasteboard.general
         let snapshot = PasteboardSnapshot(pasteboard)
@@ -380,12 +394,15 @@ public enum FocusedInputHelperMain {
             )
         }
 
+        if settle > 0 {
+            Thread.sleep(forTimeInterval: settle)
+        }
         down.flags = .maskCommand
         up.flags = .maskCommand
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
 
-        Thread.sleep(forTimeInterval: pasteboardRestoreDelaySeconds)
+        Thread.sleep(forTimeInterval: restoreAfter)
         let restored = snapshot.restore(to: pasteboard)
         return .success(method: "paste-keycode", clipboardRestored: restored)
     }

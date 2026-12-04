@@ -883,6 +883,12 @@ final class UntypeUIModel: ObservableObject {
         guard let frontmost, isExternalFocusedInputApplication(frontmost) else {
             return
         }
+        if KeystrokeForwardingApps.contains(bundleIdentifier: frontmost.bundleIdentifier) {
+            // A virtual machine or remote desktop drops the text of typed
+            // keystrokes; the text is pasted at release instead.
+            appendEvent("diagnostic.info: [untype] a virtual machine or remote desktop is in front: the text is pasted at release, not typed live")
+            return
+        }
         liveTyper = LiveFocusedInputTyper(targetPID: frontmost.processIdentifier)
         turnFieldAnchor = TurnFieldAnchor.capture(in: frontmost)
         appendEvent("diagnostic.info: [untype] the dictated text can\(turnFieldAnchor.map { " be read back from the field (\($0.name))" } ?? "not be read back from the field")")
@@ -6698,6 +6704,9 @@ private final class UntypeHotkeyMonitor {
     private var eventTap: UntypeQuartzHotkeyEventTap?
     private var carbonMonitor: UntypeCarbonHotkeyMonitor?
     private let state = UntypeHotkeySharedState()
+    private var activationObserver: NSObjectProtocol?
+    /// The hotkey is left to a virtual machine or remote desktop in front.
+    private var yieldingToForwardingApp = false
 
     init(model: UntypeUIModel) {
         self.model = model
@@ -6764,13 +6773,52 @@ private final class UntypeHotkeyMonitor {
                 return self.handle(event: event, source: "local-monitor", suppress: true) ? nil : event
             }
             model?.appendEvent("diagnostic.info: [untype] hotkey monitor: \(model?.hotkeyMonitorStatus ?? "unknown") (\(settings.hotkey))")
+            activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.followAppInFront()
+                }
+            }
+            followAppInFront()
         } catch {
             model?.hotkeyMonitorStatus = "invalid hotkey"
             model?.events.append("diagnostic.warning: \(error.localizedDescription)")
         }
     }
 
+    /// A virtual machine or remote desktop in front gets the hotkey, for an
+    /// untype running inside it (FR-107); any other app, untype keeps it.
+    /// While a press of untype's own is held, nothing changes until its
+    /// release.
+    private func followAppInFront() {
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        let yielding = KeystrokeForwardingApps.contains(bundleIdentifier: frontmost?.bundleIdentifier)
+        state.setYielding(yielding)
+        guard !state.isPressed() else {
+            return
+        }
+        if yielding {
+            carbonMonitor?.suspend()
+        } else {
+            carbonMonitor?.resume()
+        }
+        if yielding != yieldingToForwardingApp {
+            yieldingToForwardingApp = yielding
+            model?.appendEvent(yielding
+                ? "diagnostic.info: [untype] a virtual machine or remote desktop is in front: the push-to-talk hotkey is left to it"
+                : "diagnostic.info: [untype] the push-to-talk hotkey is untype's again")
+        }
+    }
+
     func stop() {
+        if let activationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(activationObserver)
+        }
+        activationObserver = nil
+        yieldingToForwardingApp = false
         eventTap?.stop()
         carbonMonitor?.stop()
         if let localMonitor {
@@ -6794,6 +6842,9 @@ private final class UntypeHotkeyMonitor {
         // untype's own live-typing keystrokes: never a hotkey press, release
         // or operator toggle.
         if let cgEvent = event.cgEvent, isUntypeSyntheticKeyboardEvent(cgEvent) {
+            return false
+        }
+        if state.passesThrough() {
             return false
         }
         if event.type == .keyDown, !event.isARepeat, descriptor.matches(event) {
@@ -6840,7 +6891,7 @@ private final class UntypeHotkeyMonitor {
     }
 
     private func dispatch(_ event: UntypeHotkeyEvent) {
-        dispatchToUI { [weak model] in
+        dispatchToUI { [weak model, weak self] in
             guard let model else {
                 return
             }
@@ -6849,6 +6900,9 @@ private final class UntypeHotkeyMonitor {
                 model.handleHotkeyPress(source: source)
             case .release(let source):
                 model.handleHotkeyRelease(source: source)
+                // A press held while a virtual machine came to the front:
+                // the hotkey is handed over now that it is released.
+                self?.followAppInFront()
             case .toggleOperator(let key, let source):
                 model.appendEvent("diagnostic.info: [untype] protocol operator hotkey \(key.rawValue) (\(source))")
                 model.toggleOperator(key)
@@ -6882,8 +6936,29 @@ private final class UntypeCarbonHotkeyMonitor {
         self.emit = emit
     }
 
+    /// Registers the hotkey again after `suspend()`.
+    func resume() {
+        guard hotkeyRefs.isEmpty, handlerRef != nil else {
+            return
+        }
+        registerHotkeys()
+    }
+
+    /// Gives the key combination back to the system, so the app in front
+    /// gets it; the handler stays installed.
+    func suspend() {
+        for hotkeyRef in hotkeyRefs {
+            UnregisterEventHotKey(hotkeyRef)
+        }
+        hotkeyRefs.removeAll()
+    }
+
+    var isSuspended: Bool {
+        hotkeyRefs.isEmpty
+    }
+
     func start() -> Bool {
-        guard let keyCode = descriptor.carbonKeyCode else {
+        guard descriptor.carbonKeyCode != nil else {
             return false
         }
         var eventTypes = [
@@ -6900,6 +6975,18 @@ private final class UntypeCarbonHotkeyMonitor {
         )
         guard handlerStatus == noErr else {
             return false
+        }
+        registerHotkeys()
+        if hotkeyRefs.isEmpty {
+            stop()
+            return false
+        }
+        return true
+    }
+
+    private func registerHotkeys() {
+        guard let keyCode = descriptor.carbonKeyCode else {
+            return
         }
         for (index, modifiers) in descriptor.carbonModifierCombinations.enumerated() {
             var hotkeyRef: EventHotKeyRef?
@@ -6919,11 +7006,6 @@ private final class UntypeCarbonHotkeyMonitor {
                 hotkeyRefs.append(hotkeyRef)
             }
         }
-        if hotkeyRefs.isEmpty {
-            stop()
-            return false
-        }
-        return true
     }
 
     func stop() {
@@ -6983,12 +7065,31 @@ private final class UntypeHotkeySharedState: @unchecked Sendable {
     private let lock = NSLock()
     private var pressed = false
     private var hasReleaseHook = false
+    /// A virtual machine or remote desktop is in front: the hotkey is left
+    /// to it (an untype running inside it), so a new press is not caught
+    /// here. A press already caught still gets its release (FR-107).
+    private var yielding = false
 
     func reset() {
         lock.lock()
         pressed = false
         hasReleaseHook = false
+        yielding = false
         lock.unlock()
+    }
+
+    func setYielding(_ value: Bool) {
+        lock.lock()
+        yielding = value
+        lock.unlock()
+    }
+
+    /// True when the hotkey must pass through untouched: yielding, and no
+    /// press of untype's own waiting for its release.
+    func passesThrough() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return yielding && !pressed
     }
 
     func setReleaseHookAvailable(_ available: Bool) {
@@ -7102,7 +7203,7 @@ private final class UntypeQuartzHotkeyEventTap {
             emit(.warning("Quartz hotkey event tap was disabled by macOS and was re-enabled. If this repeats, grant Input Monitoring permission to the launching app."))
             return false
         }
-        if isUntypeSyntheticKeyboardEvent(event) {
+        if isUntypeSyntheticKeyboardEvent(event) || state.passesThrough() {
             return false
         }
         if type == .keyDown, descriptor.matches(event), event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {

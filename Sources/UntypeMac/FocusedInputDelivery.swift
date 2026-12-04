@@ -24,6 +24,9 @@ public struct FocusedInputDeliveryResult: Codable, Equatable, Sendable {
     public let axSelectedTextRangeSettable: Bool?
     public let axSelectedTextSettable: Bool?
     public let pasteboardAvailable: Bool?
+    /// `keystroke-forwarding` when the text went to a virtual machine or a
+    /// remote desktop; nil for any other app.
+    public let targetKind: String?
 
     enum CodingKeys: String, CodingKey {
         case ok
@@ -41,6 +44,7 @@ public struct FocusedInputDeliveryResult: Codable, Equatable, Sendable {
         case axSelectedTextRangeSettable = "ax_selected_text_range_settable"
         case axSelectedTextSettable = "ax_selected_text_settable"
         case pasteboardAvailable = "pasteboard_available"
+        case targetKind = "target_kind"
     }
 
     public init(
@@ -58,7 +62,8 @@ public struct FocusedInputDeliveryResult: Codable, Equatable, Sendable {
         axSelectedTextRangeReadable: Bool? = nil,
         axSelectedTextRangeSettable: Bool? = nil,
         axSelectedTextSettable: Bool? = nil,
-        pasteboardAvailable: Bool? = nil
+        pasteboardAvailable: Bool? = nil,
+        targetKind: String? = nil
     ) {
         self.ok = ok
         self.method = method
@@ -75,6 +80,20 @@ public struct FocusedInputDeliveryResult: Codable, Equatable, Sendable {
         self.axSelectedTextRangeSettable = axSelectedTextRangeSettable
         self.axSelectedTextSettable = axSelectedTextSettable
         self.pasteboardAvailable = pasteboardAvailable
+        self.targetKind = targetKind
+    }
+
+    /// The same result, marked with the kind of app it went to.
+    public func withTargetKind(_ kind: String) -> FocusedInputDeliveryResult {
+        FocusedInputDeliveryResult(
+            ok: ok, method: method, code: code, message: message,
+            targetRole: targetRole, targetSubrole: targetSubrole,
+            clipboardRestored: clipboardRestored, accessibilityTrusted: accessibilityTrusted,
+            focusedElementAvailable: focusedElementAvailable, axValueReadable: axValueReadable,
+            axValueSettable: axValueSettable, axSelectedTextRangeReadable: axSelectedTextRangeReadable,
+            axSelectedTextRangeSettable: axSelectedTextRangeSettable, axSelectedTextSettable: axSelectedTextSettable,
+            pasteboardAvailable: pasteboardAvailable, targetKind: kind
+        )
     }
 
     public static func success(

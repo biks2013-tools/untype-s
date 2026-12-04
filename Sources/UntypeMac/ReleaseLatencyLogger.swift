@@ -229,6 +229,8 @@ public struct ReleaseLatencyFocusedInput: Codable, Equatable, Sendable {
     public let focusedElementAvailable: Bool?
     public let targetRole: String?
     public let targetSubrole: String?
+    /// `keystroke-forwarding`: a virtual machine or remote desktop.
+    public let targetKind: String?
 
     enum CodingKeys: String, CodingKey {
         case attempted
@@ -239,6 +241,7 @@ public struct ReleaseLatencyFocusedInput: Codable, Equatable, Sendable {
         case focusedElementAvailable = "focused_element_available"
         case targetRole = "target_role"
         case targetSubrole = "target_subrole"
+        case targetKind = "target_kind"
     }
 
     public init(
@@ -249,7 +252,8 @@ public struct ReleaseLatencyFocusedInput: Codable, Equatable, Sendable {
         accessibilityTrusted: Bool? = nil,
         focusedElementAvailable: Bool? = nil,
         targetRole: String? = nil,
-        targetSubrole: String? = nil
+        targetSubrole: String? = nil,
+        targetKind: String? = nil
     ) {
         self.attempted = attempted
         self.ok = ok
@@ -259,6 +263,7 @@ public struct ReleaseLatencyFocusedInput: Codable, Equatable, Sendable {
         self.focusedElementAvailable = focusedElementAvailable
         self.targetRole = targetRole
         self.targetSubrole = targetSubrole
+        self.targetKind = targetKind
     }
 
     public static func notAttempted() -> ReleaseLatencyFocusedInput {
@@ -274,7 +279,8 @@ public struct ReleaseLatencyFocusedInput: Codable, Equatable, Sendable {
             accessibilityTrusted: result.accessibilityTrusted,
             focusedElementAvailable: result.focusedElementAvailable,
             targetRole: result.targetRole,
-            targetSubrole: result.targetSubrole
+            targetSubrole: result.targetSubrole,
+            targetKind: result.targetKind
         )
     }
 
