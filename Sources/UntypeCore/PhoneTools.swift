@@ -309,6 +309,12 @@ public final class PhoneTools: LiveVoiceToolbox, @unchecked Sendable {
             required: []
         ),
         LiveVoiceTool(
+            name: "open_in_youtube",
+            description: "Opens a video on the phone, in YouTube. Give the video's address exactly as a list or open_video gave it.",
+            parameters: [.init(name: "url", type: "string", description: "The video's YouTube address (url).")],
+            required: ["url"]
+        ),
+        LiveVoiceTool(
             name: "open_teams_calendar",
             description: "Brings the calendar of Microsoft Teams on the phone's screen, for the user to look at. You cannot read it.",
             parameters: [],
@@ -335,6 +341,7 @@ public final class PhoneTools: LiveVoiceToolbox, @unchecked Sendable {
         "You can call a contact's number (call_contact), only when the user asks to call. Say whom you are calling, and which number when there are several, before you call it. The phone asks the user to confirm; once the call starts the microphone belongs to it and this conversation ends, so say goodbye in that same sentence.",
         "When the user asks to see the channels or the sites they follow, bring the list on the screen with show_followed, and say in a few words what is in it (list_channels and list_sites give it to you). They may change it there themselves or ask you to.",
         "Say a phone number or an address aloud only when the user asks for it.",
+        "When the user asks to see or to open a video on YouTube, open it with open_in_youtube. In a spoken answer do not read a video's address out letter by letter: say that you can open it, or that it is written in the conversation on the screen.",
         "A tool's answer says whether the thing is on the screen now or waits for the user to tap a notification or to return to untype: tell the user exactly that."
     ].joined(separator: "\n")
 
@@ -351,6 +358,11 @@ public final class PhoneTools: LiveVoiceToolbox, @unchecked Sendable {
             case "call_contact": answer = try await call(given)
             case "show_followed":
                 answer = ["done": Self.say(try await host.showFollowed(), what: "The list of channels, topics and sites")]
+            case "open_in_youtube":
+                guard let id = (given["url"] as? String).flatMap(YouTubeVideo.videoID(from:)), let url = URL(string: YouTubeVideo.watchURL(id)) else {
+                    throw VideoDigestError.source("open_in_youtube needs a video's YouTube address, as a list gave it.")
+                }
+                answer = ["done": Self.say(try await host.open(url, title: "the video in YouTube"), what: "The video in YouTube")]
             case "open_teams_calendar":
                 answer = ["done": Self.say(try await host.open(PhoneContacts.teamsCalendar, title: "the calendar in Teams"), what: "Teams, asked for its calendar,")]
             case "calendar_events": answer = try await events(given)

@@ -600,7 +600,7 @@ private struct TurnList: View {
                     ForEach(turns.filter { !$0.text.isEmpty }) { turn in
                         VStack(alignment: .leading, spacing: 2) {
                             Text(label(turn.role)).font(.caption).foregroundStyle(.secondary)
-                            Text(turn.text)
+                            Text(Self.linked(turn.text))
                                 .font(turn.role == .tool ? .caption : .body)
                                 .foregroundStyle(turn.role == .tool ? .secondary : .primary)
                                 .textSelection(.enabled)
@@ -618,6 +618,21 @@ private struct TurnList: View {
                 }
             }
         }
+    }
+
+    /// The text with its web addresses as links to tap (a video's address, FR-108).
+    private static func linked(_ text: String) -> AttributedString {
+        var attributed = AttributedString(text)
+        guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else { return attributed }
+        for match in detector.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+            guard let url = match.url, ["http", "https"].contains(url.scheme ?? ""),
+                  let range = Range(match.range, in: text),
+                  let lower = AttributedString.Index(range.lowerBound, within: attributed),
+                  let upper = AttributedString.Index(range.upperBound, within: attributed) else { continue }
+            attributed[lower..<upper].link = url
+            attributed[lower..<upper].underlineStyle = .single
+        }
+        return attributed
     }
 
     private func label(_ role: VideoConversationTurn.Role) -> String {

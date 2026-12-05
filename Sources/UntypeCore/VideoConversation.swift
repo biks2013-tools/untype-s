@@ -945,8 +945,9 @@ public final class VideoConversation: ObservableObject {
             return "\(object["url"] as? String ?? "") [content: \(content.count.formatted()) characters]"
         }
         if let videos = object["videos"] as? [[String: Any]] {
-            let lines = videos.map { "\($0["number"] as? Int ?? 0). \($0["title"] as? String ?? "") — \($0["channel"] as? String ?? "")" }
-            return (lines + [object["note"] as? String].compactMap { $0 }).joined(separator: "\n")
+            // Each video with its address under it, to tap (FR-108).
+            let lines = videos.map { "\($0["number"] as? Int ?? 0). \($0["title"] as? String ?? "") — \($0["channel"] as? String ?? "")" + (($0["url"] as? String).map { "\n   \($0)" } ?? "") }
+            return (lines + [object["more"] as? String, object["note"] as? String].compactMap { $0 }).joined(separator: "\n")
         }
         // The followed sites (FR-102): the lists as they are, an article by its size.
         if let articles = object["articles"] as? [[String: Any]] {

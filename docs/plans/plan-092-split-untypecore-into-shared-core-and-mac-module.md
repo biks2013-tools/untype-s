@@ -1,6 +1,6 @@
 # Plan 092: split `UntypeCore` into a shared core and a Mac module
 
-**Date:** 2026-12-04. **Status:** phase 1 committed (6de1614); phase 2 done in the working tree on 2026-12-04, not committed; build, 695 tests, the iOS simulator build and a release build pass; push-to-talk and focused-input delivery not yet checked in the app.
+**Date:** 2026-12-04. **Status:** done. Phase 1 committed 6de1614, phase 2 committed 55d8fb0 (2026-12-04, not pushed). Build 110 (built after phase 2) is installed and delivers to the focused input: the record of 2026-12-04T21:24Z in `release-latency.jsonl` has `focused_input.ok=true`. Not checked: a device build of the iOS app.
 
 ## Request
 

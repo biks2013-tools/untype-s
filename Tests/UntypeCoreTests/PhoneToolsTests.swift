@@ -158,7 +158,7 @@ private func object(_ text: String) -> [String: Any] {
 @Test func twoToolboxesAnswerEachForItsOwnTools() async throws {
     let both = LiveVoiceToolboxes(WebSearchTool(apiKey: "k", settings: try .init(results: 1, contents: 1, characters: 500)), PhoneTools(host: FakePhone(people)))
     #expect(both.tools.map(\.name).contains("web_search"))
-    #expect(both.tools.map(\.name).suffix(7) == ["show_contact", "open_conversation", "call_contact", "calendar_events", "show_event", "show_followed", "open_teams_calendar"])
+    #expect(both.tools.map(\.name).suffix(8) == ["show_contact", "open_conversation", "call_contact", "calendar_events", "show_event", "show_followed", "open_in_youtube", "open_teams_calendar"])
     #expect(object(await both.run(name: "find_contacts", arguments: #"{"name":"Anna"}"#))["contacts"] != nil)
 }
 
@@ -224,6 +224,11 @@ private func at(_ day: Int, _ hour: Int, _ minute: Int = 0) -> Date {
 
     _ = await tools.run(name: "open_teams_calendar", arguments: "{}")
     #expect(host.opened.last?.absoluteString == "msteams://teams.microsoft.com/l/entity/ef56c0de-36fc-4ef8-b417-3d82ba9d073c/calendar")
+
+    // A video's address is opened in YouTube; anything else is refused (FR-108).
+    _ = await tools.run(name: "open_in_youtube", arguments: #"{"url":"https://youtu.be/aaaaaaaaa01"}"#)
+    #expect(host.opened.last?.absoluteString == "https://www.youtube.com/watch?v=aaaaaaaaa01")
+    #expect(object(await tools.run(name: "open_in_youtube", arguments: #"{"url":"https://example.com/"}"#))["error"] != nil)
 
     // The saved turn keeps how many, not what.
     let output = await tools.run(name: "calendar_events", arguments: #"{"start":"2026-12-02","days":1}"#)

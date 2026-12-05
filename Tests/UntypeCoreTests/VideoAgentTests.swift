@@ -100,7 +100,13 @@ private let feed = """
 
 /// A made-up YouTube and web search: the feed above for Alpha Talks, two
 /// topic results (one of Beta Lab), and the videos' details.
-private func tools(_ folder: URL, transcribed: @escaping @Sendable (String) -> Void = { _ in }) throws -> VideoAgentTools {
+private func utc() -> Calendar {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(identifier: "UTC")!
+    return calendar
+}
+
+private func tools(_ folder: URL, feed: String = feed, calendar: Calendar = utc(), transcribed: @escaping @Sendable (String) -> Void = { _ in }) throws -> VideoAgentTools {
     let http: WebSearchTool.HTTP = { request in
         let address = request.url!.absoluteString
         let body: Data
@@ -138,7 +144,8 @@ private func tools(_ folder: URL, transcribed: @escaping @Sendable (String) -> V
             let channel = id.hasPrefix("b") ? beta : id.hasPrefix("a") ? alpha : VideoChannel(id: "UCcccccccccccccccccccccc", name: "Gamma")
             return VideoInfo(id: id, url: "", title: "Title of \(id)", channel: channel.name, durationSeconds: 600, description: "", chapters: [], thumbnailURL: "", channelID: channel.id)
         },
-        now: { ISO8601DateFormatter().date(from: "2026-11-29T12:00:00Z")! }
+        now: { ISO8601DateFormatter().date(from: "2026-11-29T12:00:00Z")! },
+        calendar: calendar
     )
 }
 
@@ -159,14 +166,20 @@ private func tools(_ folder: URL, transcribed: @escaping @Sendable (String) -> V
     // the older one of the feed is too old; the channel page among the search results is no video.
     #expect(week.map { $0["title"] as? String } == ["The newest one", "Title of bbbbbbbbbb1", "Title of cccccccccc1"])
     #expect(week.map { $0["channel"] as? String } == ["Alpha Talks", "Beta Lab", "Gamma"])
-    #expect(week[0]["published"] as? String == "2026-11-28")
+    #expect(week[0]["published"] as? String == "2026-11-28 (yesterday)")
+    #expect(week[0]["url"] as? String == "https://www.youtube.com/watch?v=aaaaaaaaaa2")
+    #expect(week[1]["found"] as? String == "2026-11-29 (today)")
     #expect(week[1]["found_by"] as? String == "the topic “agents”")
 
     // Muting by the number of a listed video: named back, gone from the next list.
     let muted = object(await agent.run(name: "mute_channel", arguments: #"{"number":2}"#))
     #expect(muted["done"] as? String == "Beta Lab is now muted and no longer followed.")
-    let after = object(await agent.run(name: "new_videos", arguments: #"{"days":60}"#))["videos"] as? [[String: Any]] ?? []
-    #expect(after.map { $0["channel"] as? String } == ["Alpha Talks", "Alpha Talks", "Gamma"])
+    // What was given is not given again (FR-108): of sixty days, only the older video is left, with the next number.
+    let sixty = object(await agent.run(name: "new_videos", arguments: #"{"days":60}"#))
+    let after = sixty["videos"] as? [[String: Any]] ?? []
+    #expect(after.map { $0["title"] as? String } == ["Older & wiser"])
+    #expect(after.first?["number"] as? Int == 4)
+    #expect((sixty["left_out"] as? String)?.hasPrefix("1 of these days") == true)
 
     // By name, and by nothing at all when no video is open.
     #expect(object(await agent.run(name: "follow_channel", arguments: #"{"channel":"gamma"}"#))["done"] as? String == "Gamma is now followed.")
@@ -365,4 +378,112 @@ Write to someone@example.com or see https://example.com/watch?v=notyoutube1 for 
     #expect(object(await agent.run(name: "move_channel", arguments: #"{"channel":"Gamma"}"#))["error"] != nil)
     try VideoChannels.update(folder) { $0.mute(beta) }
     #expect((object(await agent.run(name: "move_channel", arguments: #"{"channel":"Beta Lab","place":1}"#))["error"] as? String)?.contains("not followed") == true)
+}
+
+
+// FR-108: the history of the videos the agent found.
+
+private func entry(_ id: String, _ title: String, _ published: String) -> String {
+    """
+     <entry>
+      <id>yt:video:\(id)</id><yt:videoId>\(id)</yt:videoId><yt:channelId>UCaaaaaaaaaaaaaaaaaaaaaa</yt:channelId>
+      <title>\(title)</title>
+      <author><name>Alpha Talks</name></author>
+      <published>\(published)</published>
+     </entry>
+    """
+}
+
+@Test func eachCallGivesTheNextVideosAndNoneTwiceEvenInANewConversation() async throws {
+    let folder = try library()
+    defer { try? FileManager.default.removeItem(at: folder) }
+    try VideoChannels.update(folder) { $0.follow(alpha) }
+    let seven = "<feed>" + (1...7).map { entry("aaaaaaaaa0\($0)", "Talk \($0)", "2026-11-28T1\($0):00:00+00:00") }.joined() + "</feed>"
+    let agent = try tools(folder, feed: seven)
+
+    let first = object(await agent.run(name: "new_videos", arguments: #"{"days":3}"#))
+    let firstVideos = first["videos"] as? [[String: Any]] ?? []
+    #expect(firstVideos.map { $0["title"] as? String } == ["Talk 7", "Talk 6", "Talk 5", "Talk 4", "Talk 3"])
+    #expect(firstVideos.map { $0["number"] as? Int } == [1, 2, 3, 4, 5])
+    #expect(firstVideos[0]["url"] as? String == "https://www.youtube.com/watch?v=aaaaaaaaa07")
+    #expect((first["more"] as? String)?.hasPrefix("2 more wait") == true)
+    // Found and kept, but only the five that were given count as given.
+    let kept = try VideoHistory.load(folder)
+    #expect(kept.videos.count == 7)
+    #expect(kept.videos.filter { $0.presented != nil }.count == 5)
+
+    let second = object(await agent.run(name: "new_videos", arguments: #"{"days":3}"#))
+    let secondVideos = second["videos"] as? [[String: Any]] ?? []
+    #expect(secondVideos.map { $0["title"] as? String } == ["Talk 2", "Talk 1"])
+    #expect(secondVideos.map { $0["number"] as? Int } == [6, 7])
+    #expect(second["more"] == nil)
+    // A number of the first list still means its video.
+    #expect((object(await agent.run(name: "mute_channel", arguments: #"{"number":1}"#))["done"] as? String)?.hasPrefix("Alpha Talks") == true)
+    try VideoChannels.update(folder) { $0.follow(alpha) }
+
+    // Another conversation, later: nothing is given again.
+    let later = object(await try tools(folder, feed: seven).run(name: "new_videos", arguments: #"{"days":3}"#))
+    #expect((later["videos"] as? [Any])?.isEmpty == true)
+    #expect((later["note"] as? String)?.contains("not been given already") == true)
+}
+
+@Test func theVideosOfADayFollowTheUsersCalendarAndIncludeTheOnesGivenBefore() async throws {
+    let folder = try library()
+    defer { try? FileManager.default.removeItem(at: folder) }
+    try VideoChannels.update(folder) { $0.follow(alpha) }
+    var athens = Calendar(identifier: .gregorian)
+    athens.timeZone = TimeZone(identifier: "Europe/Athens")!
+    // Half past midnight and half past eleven at night in Athens, an hour apart; now is 14:00 there on the 29th.
+    let feed = "<feed>" + entry("aaaaaaaaa01", "After midnight", "2026-11-28T22:30:00+00:00") + entry("aaaaaaaaa02", "Before midnight", "2026-11-28T21:30:00+00:00") + "</feed>"
+    let agent = try tools(folder, feed: feed, calendar: athens)
+
+    let today = object(await agent.run(name: "videos_of_day", arguments: #"{"days_ago":0}"#))
+    let todays = today["videos"] as? [[String: Any]] ?? []
+    #expect(today["day"] as? String == "2026-11-29 (today)")
+    #expect(todays.map { $0["title"] as? String } == ["After midnight"])
+    #expect(todays.first?["published"] as? String == "2026-11-29 (today)")
+    #expect(todays.first?["presented_before"] as? Bool == false)
+
+    // new_videos gives only the one not given yet.
+    let new = object(await agent.run(name: "new_videos", arguments: #"{"days":2}"#))["videos"] as? [[String: Any]] ?? []
+    #expect(new.map { $0["title"] as? String } == ["Before midnight"])
+
+    // Asked by day, both are there again, marked as given before.
+    let again = object(await agent.run(name: "videos_of_day", arguments: #"{"days_ago":0}"#))["videos"] as? [[String: Any]] ?? []
+    #expect(again.first?["presented_before"] as? Bool == true)
+    let yesterday = object(await agent.run(name: "videos_of_day", arguments: #"{"days_ago":1}"#))
+    #expect((yesterday["videos"] as? [[String: Any]] ?? []).map { $0["title"] as? String } == ["Before midnight"])
+    #expect(yesterday["total_of_the_day"] as? Int == 1)
+    let before = object(await agent.run(name: "videos_of_day", arguments: #"{"days_ago":2}"#))
+    #expect((before["note"] as? String) == "No video of that day is known.")
+    #expect(object(await agent.run(name: "videos_of_day", arguments: "{}"))["error"] != nil)
+}
+
+@Test func aHistoryThatICloudHasNotBroughtYetIsNotReadAsEmpty() async throws {
+    let folder = try library()
+    defer { try? FileManager.default.removeItem(at: folder) }
+    try VideoChannels.update(folder) { $0.follow(alpha) }
+    try Data().write(to: folder.appendingPathComponent(".VideoHistory.json.icloud"))
+    let answer = object(await try tools(folder).run(name: "new_videos", arguments: #"{"days":7}"#))
+    #expect((answer["error"] as? String)?.contains("not on this device yet") == true)
+    #expect(!FileManager.default.fileExists(atPath: VideoHistory.file(in: folder).path))
+}
+
+@Test func aVideoThatWasOpenedIsKeptAsTalkedAbout() async throws {
+    let folder = try library()
+    defer { try? FileManager.default.removeItem(at: folder) }
+    try VideoChannels.update(folder) { $0.follow(alpha) }
+    let agent = try tools(folder)
+    _ = await agent.run(name: "new_videos", arguments: #"{"days":7}"#)
+    let opened = object(await agent.run(name: "open_video", arguments: #"{"number":1}"#))
+    #expect(opened["url"] as? String == "https://www.youtube.com/watch?v=aaaaaaaaaa2")
+    #expect(opened["talked_about_before"] == nil)
+    #expect(try VideoHistory.load(folder)["aaaaaaaaaa2"]?.opened != nil)
+    let day = object(await agent.run(name: "videos_of_day", arguments: #"{"days_ago":1}"#))["videos"] as? [[String: Any]] ?? []
+    #expect(day.first?["talked_about"] as? String == "today")
+    #expect((object(await agent.run(name: "open_video", arguments: #"{"number":1}"#))["talked_about_before"] as? String)?.hasPrefix("2026-11-29 (today)") == true)
+}
+
+@MainActor @Test func aListOfVideosIsShownWithEachVideosAddress() {
+    #expect(VideoConversation.summary(of: #"{"videos":[{"number":1,"title":"Talk","channel":"Alpha Talks","url":"https://www.youtube.com/watch?v=aaaaaaaaa01"}],"more":"2 more wait."}"#) == "1. Talk — Alpha Talks\n   https://www.youtube.com/watch?v=aaaaaaaaa01\n2 more wait.")
 }

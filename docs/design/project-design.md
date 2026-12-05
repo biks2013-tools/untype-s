@@ -117,6 +117,7 @@ Rules:
 - A new test goes to `UntypeMacTests` when it names anything of `UntypeMac`, otherwise to `UntypeCoreTests`.
 
 ## Design Decisions
+- The video agent's history (FR-108) is a file of its own in the library, `VideoHistory.json`, not new fields of `Channels.json`: a build that does not know it leaves it alone, where an older build rewriting `Channels.json` would drop them. The tool cannot hear what the model says, so "given to the user" means "was in a page a tool returned": `new_videos` returns five at a time and records exactly those as given. Asking by day (`videos_of_day`) does not leave out what was given, it marks it. Days are those of the device's calendar, not 24-hour windows in UTC.
 - SwiftPM-first architecture follows the investigation recommendation in `docs/reference/investigation-swift-drop-in-replacement.md`.
 - CLI/protocol/provider parity is the first implementation milestone, but the project is not considered a final drop-in replacement until `untype ui` parity is complete.
 - Native AVFoundation capture replaces the source project's `sox` subprocess. `sox` must not be used as a hidden fallback.
