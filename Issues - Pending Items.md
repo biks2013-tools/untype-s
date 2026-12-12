@@ -2,6 +2,14 @@
 
 ## Pending Items
 
+### P2 - Moving and deleting emails, and adding to the work calendar (FR-115): iPhone build 38 installed, the changing tools not run on real data, not committed (2026-12-12)
+
+Run against the real mailbox: only the folder search. To check on the device, on an email and a day that do not matter: "move this to the folder …", "delete it" (it must be in Deleted Items afterwards), "put the dentist in my calendar on … at … for half an hour" (the item must be there, with the right time and nobody invited). Open: the yes before a move or a deletion rests on the model, the app does not ask again; nothing undoes a move from the phone (the email is moved back by hand); the agent cannot change or delete an item it made; with 260 folders a short name fits many, and the model is told to ask which.
+
+### P2 - The assistant as the app's first screen (FR-114): iPhone build 37 installed, not checked on the device, not committed (2026-12-12)
+
+Seen in the simulator with made-up turns only. To check on the device: the app opens on Assistant; the microphone button starts a spoken conversation that goes on with the thread; a typed message starts a written one; the bar while talking (the sphere, Mute, End, Speak with the microphone on demand); the history list (search, swipe to delete, tap to go on with one); New; the badge on the tab while a conversation goes on behind another tab, and that Dictate and Meetings then refuse. Open: a spoken conversation is no longer ended by leaving its screen, only by End, a call, or the app being closed; from a written conversation to a spoken one the user ends and taps the microphone; the web search's numbers are now only in Settings.
+
 ### P2 - The agent's tools for its earlier conversations (FR-113): iPhone build 36 installed, not checked on the device, not committed (2026-12-11)
 
 To check on the device, in a conversation with the agent: "what did we talk about yesterday", "find the conversation about …", "delete the conversation about …" (it must name it and wait for a yes), "start a new conversation", "go on with the conversation about …". Open: (1) the switch ends the conversation and starts another 0.7 s later; whether the microphone and the loudspeaker come back cleanly each time was not tried; (2) a deletion rests on the model asking first, nothing in the app asks again; (3) after a switch the new conversation says nothing until the user speaks; (4) the Mac has the three reading and deleting tools only from its next release, and cannot switch.

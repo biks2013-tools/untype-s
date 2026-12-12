@@ -61,6 +61,11 @@ final class MeetingSession: ObservableObject {
         guard phase == .idle else {
             return
         }
+        // The assistant's conversation can go on behind another tab (FR-114).
+        guard !VideoTalkPhone.isActive else {
+            problem = "End the conversation with the assistant first: it uses the microphone."
+            return
+        }
         problem = nil
         lastSaved = nil
         segments = []

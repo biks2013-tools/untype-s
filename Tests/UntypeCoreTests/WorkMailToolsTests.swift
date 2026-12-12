@@ -151,22 +151,25 @@ private func athens() -> Calendar {
 
 @Test func theToolsRunOnlyReadingAndDraftCommands() async {
     let box = Mailbox { words in
-        words.prefix(2) == ["calendar", "list"]
-            ? printed([["id": "ev-1", "subject": "Planning", "start": "2026-12-10T08:00:00Z", "end": "2026-12-10T09:00:00Z"]])
-            : printed(["messages": [email("id-a", subject: "Plan")], "id": "draft-1"])
+        switch Array(words.prefix(2)) {
+        case ["calendar", "list"]: return printed([["id": "ev-1", "subject": "Planning", "start": "2026-12-10T08:00:00Z", "end": "2026-12-10T09:00:00Z"]])
+        case ["folders", "list"]: return printed([["id": "f-1", "name": "Projects", "path": "Inbox/Projects"]])
+        default: return printed(["messages": [email("id-a", subject: "Plan")], "id": "draft-1"])
+        }
     }
     let tools = WorkMailTools(host: box)
     // Every tool, and a draft of every kind, with everything a model could give.
     for kind in ["new", "reply", "reply_all", "forward"] {
         for tool in WorkMailTools.own {
-            _ = await tools.run(name: tool.name, arguments: #"{"folder":"inbox","query":"x","message":1,"draft":1,"event":1,"kind":"\#(kind)","text":"x","to":"a@example.com","subject":"s","start":"2026-12-10","days":1}"#)
+            _ = await tools.run(name: tool.name, arguments: #"{"folder":"inbox","query":"x","message":1,"draft":1,"event":1,"kind":"\#(kind)","text":"x","to":"a@example.com","subject":"s","start":"2026-12-10","days":1,"name":"proj","messages":"1","folder":1,"title":"t","all_day":"yes"}"#)
         }
     }
     _ = await tools.run(name: "messages_delete", arguments: #"{"message":1}"#)
     let allowed: Set<[String]> = [
         ["messages", "list"], ["messages", "search"], ["messages", "get"], ["messages", "thread"],
         ["drafts", "new"], ["drafts", "reply"], ["drafts", "reply-all"], ["drafts", "forward"],
-        ["drafts", "update"], ["drafts", "discard"], ["calendar", "list"], ["calendar", "get"]
+        ["drafts", "update"], ["drafts", "discard"], ["calendar", "list"], ["calendar", "get"],
+        ["folders", "list"], ["messages", "move"], ["calendar", "create"]
     ]
     #expect(Set(box.ran.map { Array($0.prefix(2)) }) == allowed)
     for words in box.ran {
@@ -248,3 +251,56 @@ private func athens() -> Calendar {
     let whole = [VideoAgentTools.instruction, SiteTools.instruction, VideoConversationDocuments.instruction, PhoneTools(host: NoPhone()).instruction(workCalendar: true), WorkMailTools.instruction].joined(separator: "\n")
     #expect(whole.utf8.count < LiveVoiceWire.liveInstructionBytes)
 }
+
+@Test func emailsAreMovedAndDeletedOnlyToAFolderAndKeepTheirNumbers() async {
+    let box = Mailbox { words in
+        switch Array(words.prefix(2)) {
+        case ["messages", "list"]: return printed(["messages": [email("id-a", subject: "Plan"), email("id-b", subject: "Budget"), email("id-c", subject: "Other")]])
+        case ["folders", "list"]: return printed([["id": "f-1", "name": "Projects", "path": "Inbox/Projects"], ["id": "f-2", "name": "Old projects", "path": "Archive/Old projects"]])
+        case ["messages", "move"]:
+            let ids = words.dropFirst(2).prefix { $0 != "--to" }
+            let deleted = words.last == "deleted"
+            return printed(["succeeded": Array(ids), "failed": [], "newIds": Dictionary(uniqueKeysWithValues: ids.map { ($0, $0 + "-moved") }), "folder": ["name": deleted ? "Deleted Items" : "Projects"]])
+        default: return printed(["id": "x"])
+        }
+    }
+    let tools = WorkMailTools(host: box)
+    _ = await tools.run(name: "mail_list", arguments: #"{"folder":"inbox"}"#)
+    // No folder is known before mail_folders gave it.
+    #expect(object(await tools.run(name: "mail_move", arguments: #"{"messages":"1","folder":1}"#))["error"] != nil)
+    let folders = object(await tools.run(name: "mail_folders", arguments: #"{"name":"proj"}"#))["folders"] as? [[String: Any]] ?? []
+    #expect(folders.map { $0["path"] as? String } == ["Inbox/Projects", "Archive/Old projects"])
+    #expect(box.ran[1] == ["folders", "list", "--filter", "proj"])
+
+    let moved = object(await tools.run(name: "mail_move", arguments: #"{"messages":"1, 2, 1","folder":1}"#))
+    #expect(box.ran[2] == ["messages", "move", "id-a", "id-b", "--to", "f-1"])
+    #expect(moved["done"] as? String == "2 emails are now in Projects.")
+
+    // Number 1 is the same email under its new id; deleting is a move to Deleted Items.
+    let deleted = object(await tools.run(name: "mail_delete", arguments: #"{"messages":"1"}"#))
+    #expect(box.ran[3] == ["messages", "move", "id-a-moved", "--to", "deleted"])
+    #expect(deleted["done"] as? String == "1 email is now in Deleted Items.")
+    #expect(object(await tools.run(name: "mail_delete", arguments: #"{"messages":"9"}"#))["error"] != nil)
+    #expect(object(await tools.run(name: "mail_delete", arguments: #"{"messages":"all"}"#))["error"] != nil)
+    #expect(!box.ran.contains { $0.prefix(2) == ["messages", "delete"] } && box.ran.count == 4)
+}
+
+@Test func anItemIsAddedToTheWorkCalendarWithoutAttendees() async {
+    let box = Mailbox { _ in printed(["id": "ev-9", "subject": "Dentist", "start": "2026-12-14T08:00:00Z", "end": "2026-12-14T08:30:00Z", "isOrganizer": true]) }
+    let tools = WorkMailTools(host: box, calendar: athens())
+    let made = object(await tools.run(name: "event_create", arguments: #"{"title":"Dentist","start":"2026-12-14 10:00","minutes":30,"place":"Main Street 1","notes":"Bring the papers"}"#))
+    #expect(box.ran[0] == ["calendar", "create", "--subject", "Dentist", "--start", "2026-12-14 10:00", "--duration", "30", "--location", "Main Street 1", "--body", "Bring the papers"])
+    #expect(made["start"] as? String == "Monday 2026-12-14 10:00" && (made["done"] as? String)?.contains("Nobody was invited") == true)
+    #expect(made["number"] as? Int == 1)
+
+    _ = await tools.run(name: "event_create", arguments: #"{"title":"Leave","start":"2026-12-24","all_day":"yes","last_day":"2026-12-26"}"#)
+    #expect(box.ran[1] == ["calendar", "create", "--subject", "Leave", "--all-day", "--start", "2026-12-24", "--end", "2026-12-26"])
+    for wrong in [#"{"title":"x","start":"tomorrow at ten","minutes":30}"#, #"{"title":"x","start":"2026-12-14 10:00"}"#, #"{"start":"2026-12-14 10:00","minutes":30}"#,
+                  #"{"title":"x","start":"2026-12-24","all_day":"yes","last_day":"2026-12-20"}"#] {
+        #expect(object(await tools.run(name: "event_create", arguments: wrong))["error"] != nil)
+    }
+    #expect(box.ran.count == 2)
+    // Nothing a model gives reaches the command as an attendee or a Teams meeting.
+    #expect(!box.ran.joined().contains { $0.contains("attendee") || $0 == "--teams" })
+}
+

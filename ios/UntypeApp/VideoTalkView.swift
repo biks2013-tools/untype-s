@@ -29,6 +29,9 @@ final class VideoTalkPhone: ObservableObject {
         return state == .connecting || state == .listening
     }
 
+    /// Connected: a message can be sent.
+    var isReady: Bool { conversation?.state == .listening }
+
     /// The conversations kept for the video (or for the agent), newest first.
     @Published private(set) var earlier: [VideoConversationRecord.Saved] = []
     /// The documents written from them (FR-92), newest first.
@@ -135,6 +138,11 @@ final class VideoTalkPhone: ObservableObject {
         // During a call iOS gives the microphone to the call alone.
         guard typed || !PhoneCall.isActive else {
             problem = "A call is in progress: the microphone belongs to it."
+            return
+        }
+        // The assistant's tab and a video's sheet can both be open (FR-114).
+        guard typed || !Self.isActive else {
+            problem = "Another conversation has the microphone: end it first."
             return
         }
         do {
@@ -291,7 +299,7 @@ struct WrittenDocument: Identifiable {
 }
 
 /// Reads a written document, with Share for it and its Word file.
-private struct WrittenDocumentView: View {
+struct WrittenDocumentView: View {
     let document: WrittenDocument
     let library: URL?
     /// Deletes it (FR-103).
@@ -692,7 +700,7 @@ private struct TalkTurns: View {
 }
 
 /// The turns of a conversation, in progress or saved.
-private struct TurnList: View {
+struct TurnList: View {
     let turns: [VideoConversationTurn]
     let modelName: String
 
@@ -724,7 +732,7 @@ private struct TurnList: View {
     }
 
     /// The text with its web addresses as links to tap (a video's address, FR-108).
-    private static func linked(_ text: String) -> AttributedString {
+    static func linked(_ text: String) -> AttributedString {
         var attributed = AttributedString(text)
         guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else { return attributed }
         for match in detector.matches(in: text, range: NSRange(text.startIndex..., in: text)) {

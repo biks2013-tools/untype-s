@@ -240,6 +240,13 @@ public struct VideoConversationTurn: Codable, Sendable, Equatable, Identifiable 
     public var role: Role
     public var text: String
     public var at: Date
+
+    public init(id: Int, role: Role, text: String, at: Date) {
+        self.id = id
+        self.role = role
+        self.text = text
+        self.at = at
+    }
 }
 
 /// A conversation as it is kept: `<stem>.conversations/<start>.json`.

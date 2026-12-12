@@ -299,7 +299,6 @@ struct VideosView: View {
     @State private var deleting: VideoDigestEntry?
     @State private var talking: VideoDigestEntry?
     @State private var transcriptPage: TranscriptPage?
-    @State private var agent = false
     @State private var channels = false
 
     var body: some View {
@@ -430,8 +429,6 @@ struct VideosView: View {
                         .accessibilityLabel("Choose the videos folder")
                 }
                 ToolbarItemGroup(placement: .topBarLeading) {
-                    Button { agent = true } label: { Label("Agent", systemImage: "waveform.and.mic") }
-                        .disabled(model.library == nil)
                     Button { channels = true } label: { Label("Channels", systemImage: "list.star") }
                         .disabled(model.library == nil)
                 }
@@ -468,9 +465,6 @@ struct VideosView: View {
             }
             .sheet(item: $talking) { entry in
                 VideoTalkView(entry: entry, library: model.library)
-            }
-            .sheet(isPresented: $agent) {
-                VideoTalkView(entry: nil, library: model.library)
             }
             .sheet(isPresented: $channels) {
                 if let library = model.library {

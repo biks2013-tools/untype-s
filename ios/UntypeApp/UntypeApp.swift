@@ -77,18 +77,26 @@ struct UntypeApp: App {
     }
 }
 
-/// Two tabs: Dictate and Meetings. A meeting being recorded covers the
-/// whole screen.
+/// Four tabs: Assistant first, then Dictate, Meetings and Videos. A meeting
+/// being recorded covers the whole screen.
 struct RootView: View {
     @EnvironmentObject private var settings: AppSettings
     @EnvironmentObject private var engine: DictationEngine
     @EnvironmentObject private var meetings: MeetingSession
     @EnvironmentObject private var videos: VideoDigestPhone
     @Environment(\.scenePhase) private var scenePhase
-    @SceneStorage("tab") private var tab = "dictate"
+    // The assistant is the first thing on the screen (FR-114); the key is
+    // new, so that the tab remembered by earlier builds does not hide it.
+    @SceneStorage("tab.v2") private var tab = "assistant"
+    /// The assistant's conversation: it goes on while another tab is in front.
+    @StateObject private var assistant = VideoTalkPhone()
 
     var body: some View {
         TabView(selection: $tab) {
+            AssistantView(talk: assistant) { tab = "videos" }
+                .tabItem { Label("Assistant", systemImage: "sparkle") }
+                .badge(assistant.isTalking ? Text("on") : nil)
+                .tag("assistant")
             DictateView()
                 .tabItem { Label("Dictate", systemImage: "mic") }
                 .tag("dictate")

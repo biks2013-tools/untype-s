@@ -47,6 +47,11 @@ final class DictationEngine: ObservableObject {
     func toggle(settings: AppSettings) {
         switch phase {
         case .idle:
+            // The assistant's conversation can go on behind another tab (FR-114).
+            guard !VideoTalkPhone.isActive else {
+                problem = "End the conversation with the assistant first: it uses the microphone."
+                return
+            }
             Task { await start(settings: settings) }
         case .listening:
             Task { await finish(settings: settings) }
