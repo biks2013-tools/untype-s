@@ -88,10 +88,25 @@ final class AppSettings: ObservableObject {
     @AppStorage("talk.provider") var talkProviderRaw = ""
     @AppStorage("talk.geminiModel") var talkGeminiModel = ""
     @AppStorage("talk.openAIModel") var talkOpenAIModel = ""
+    /// The Gemini voice (FR-109): its id, its name for showing, the language
+    /// it speaks, and the voices marked as favourites (JSON, on this device).
+    @AppStorage("talk.geminiVoice") var talkGeminiVoice = ""
+    @AppStorage("talk.geminiVoiceName") var talkGeminiVoiceName = ""
+    @AppStorage("talk.geminiVoiceLanguage") var talkGeminiVoiceLanguage = ""
+    @AppStorage("talk.geminiFavouriteVoices") private var favouriteVoicesData = Data()
+    /// OpenAI's voices (FR-110): Realtime's (Azure's too) and GPT-Live's; empty: the model's own.
+    @AppStorage("talk.openAIVoice") var talkOpenAIVoice = ""
+    @AppStorage("talk.liveVoice") var talkLiveVoice = ""
+    @AppStorage("talk.liveModel") var talkLiveModel = ""
+    @AppStorage("talk.liveBackendModel") var talkLiveBackendModel = ""
+    /// How fast the voice model speaks (a `LiveVoicePace`); empty: its own pace.
+    @AppStorage("talk.pace") var talkPaceRaw = ""
     @AppStorage("talk.openAITranscriptionModel") var talkOpenAITranscriptionModel = ""
     @AppStorage("talk.azureEndpoint") var talkAzureEndpoint = ""
     @AppStorage("talk.azureDeployment") var talkAzureDeployment = ""
     @AppStorage("talk.azureTranscription") var talkAzureTranscription = ""
+    /// The video agent reads the work mail and calendar through M365Mail (FR-111).
+    @AppStorage("talk.workMail") var talkWorkMail = false
     /// The microphone opens only on "Speak" (for places where others talk).
     @AppStorage("talk.onDemand") var talkOnDemand = false
     /// The conversation is written: no microphone, nothing spoken (FR-101).
@@ -203,6 +218,34 @@ final class AppSettings: ObservableObject {
         LiveVoiceProvider(rawValue: talkProviderRaw)
     }
 
+    var favouriteVoices: [GeminiVoice] {
+        (try? JSONDecoder().decode([GeminiVoice].self, from: favouriteVoicesData)) ?? []
+    }
+
+    func isFavourite(_ voice: GeminiVoice) -> Bool {
+        favouriteVoices.contains { $0.id == voice.id }
+    }
+
+    func toggleFavourite(_ voice: GeminiVoice) {
+        var kept = favouriteVoices
+        if let index = kept.firstIndex(where: { $0.id == voice.id }) {
+            kept.remove(at: index)
+        } else {
+            kept.append(voice)
+        }
+        favouriteVoicesData = (try? JSONEncoder().encode(kept)) ?? Data()
+    }
+
+    /// The voice the model speaks with; nil: the model's own. A voice brings
+    /// its language, which stays a field of Settings that can be changed.
+    func chooseVoice(_ voice: GeminiVoice?) {
+        talkGeminiVoice = voice?.id ?? ""
+        talkGeminiVoiceName = voice?.name ?? ""
+        if let voice, !voice.language.isEmpty {
+            talkGeminiVoiceLanguage = voice.language
+        }
+    }
+
     /// What a web search gives the voice model, as set in Settings.
     func searchSettings() throws -> WebSearchSettings {
         func number(_ text: String, _ name: String) throws -> Int {
@@ -244,7 +287,7 @@ final class AppSettings: ObservableObject {
             return key
         }
         let model: String, apiKey: String
-        var transcription: String?, endpoint: String?
+        var transcription: String?, endpoint: String?, backend: String?
         switch provider {
         case .gemini:
             model = try required(talkGeminiModel, "the Gemini Live model's name")
@@ -253,6 +296,10 @@ final class AppSettings: ObservableObject {
             model = try required(talkOpenAIModel, "the OpenAI Realtime model's name")
             apiKey = try key(Self.openAIKeyName, "OpenAI")
             transcription = try required(talkOpenAITranscriptionModel, "the model that writes down what you say")
+        case .openaiLive:
+            model = try required(talkLiveModel, "the GPT-Live model's name")
+            backend = try required(talkLiveBackendModel, "the model behind GPT-Live (it thinks and uses the tools)")
+            apiKey = try key(Self.openAIKeyName, "OpenAI")
         case .azure:
             endpoint = try required(talkAzureEndpoint, "the Azure endpoint")
             model = try required(talkAzureDeployment, "the Azure realtime deployment's name")
@@ -262,7 +309,19 @@ final class AppSettings: ObservableObject {
         guard let searchKey = KeychainStore.read(Self.searchKeyName) else {
             throw AppError("Enter the Tavily key (web search) in Settings → Talking about a video.")
         }
-        return VideoConversationSettings(provider: provider, model: model, apiKey: apiKey, transcriptionModel: transcription, endpoint: endpoint, searchKey: searchKey, search: try searchSettings())
+        func optional(_ text: String) -> String? {
+            let value = text.trimmingCharacters(in: .whitespaces)
+            return value.isEmpty ? nil : value
+        }
+        let voice: String?
+        switch provider {
+        case .gemini: voice = optional(talkGeminiVoice)
+        case .openai, .azure: voice = optional(talkOpenAIVoice)
+        case .openaiLive: voice = optional(talkLiveVoice)
+        }
+        return VideoConversationSettings(provider: provider, model: model, apiKey: apiKey, transcriptionModel: transcription, endpoint: endpoint, searchKey: searchKey, search: try searchSettings(),
+                                         voice: voice, voiceLanguage: provider == .gemini ? optional(talkGeminiVoiceLanguage) : nil,
+                                         pace: LiveVoicePace(rawValue: talkPaceRaw), backendModel: backend)
     }
 
     // MARK: - Dictionary

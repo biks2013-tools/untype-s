@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="el">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>voice-lab · Gemini Live</title>
+<link rel="stylesheet" href="/lab.css">
+</head>
+<body>
+<nav><a href="/">voice-lab</a><a class="here" href="/gemini">Gemini Live</a><a href="/openai">OpenAI</a></nav>
+<main>
+  <section class="panel">
+    <h1>Gemini Live</h1>
+    <p class="sub">Οι ρυθμίσεις ισχύουν από την επόμενη σύνδεση.</p>
+
+    <label for="model">Μοντέλο</label>
+    <select id="model"><option value="">φόρτωση…</option></select>
+    <div class="hint">Όσα μοντέλα του κλειδιού σας δέχονται ζωντανή σύνδεση.</div>
+
+    <label for="language">Κωδικός γλώσσας της φωνής</label>
+    <input type="text" id="language" list="languages" placeholder="κενό: δεν στέλνεται" autocomplete="off">
+    <datalist id="languages"></datalist>
+    <div class="hint">Π.χ. el-GR. Κενό: δεν στέλνεται, και κατά την τεκμηρίωση οι φωνές παίρνουν αμερικανική προφορά.</div>
+
+    <label for="voiceSet">Φωνές της γλώσσας</label>
+    <select id="voiceSet"></select>
+
+    <label for="voice">Φωνή</label>
+    <select id="voice"><option value="">φόρτωση…</option></select>
+    <div class="hint" id="voiceAbout"></div>
+
+
+    <label for="thinking">Σκέψη</label>
+    <select id="thinking">
+      <option value="">προεπιλογή (γρήγορη απάντηση)</option>
+      <option value="LOW">LOW</option>
+      <option value="MEDIUM">MEDIUM</option>
+      <option value="HIGH">HIGH</option>
+    </select>
+
+    <label for="instruction">Οδηγία προς το μοντέλο</label>
+    <textarea id="instruction">Είσαι ένας φιλικός συνομιλητής. Μιλάς πάντα ελληνικά, με φυσικό, καθημερινό λόγο και σύντομες απαντήσεις. Όταν ο χρήστης πει κάτι στα αγγλικά (ονόματα, τεχνικούς όρους), το καταλαβαίνεις και συνεχίζεις στα ελληνικά.</textarea>
+
+    <div class="row" style="margin-top:16px">
+      <button class="primary" id="connect">Σύνδεση</button>
+      <button id="mute" disabled>Σίγαση μικροφώνου</button>
+    </div>
+    <div id="meter"><div></div></div>
+    <p id="status">Χωρίς σύνδεση.</p>
+    <div class="hint">Με ηχεία, το πρόγραμμα περιήγησης αφαιρεί την ηχώ· με ακουστικά η δοκιμή είναι πιο καθαρή.</div>
+  </section>
+
+  <section class="panel">
+    <div id="turns"><p class="empty">Πατήστε «Σύνδεση» και μιλήστε.<br>Εδώ γράφονται όσα λέτε και όσα απαντά το μοντέλο.</p></div>
+    <div class="row" id="say">
+      <input type="text" id="text" placeholder="…ή γράψτε κάτι" disabled>
+      <button id="send" disabled>Αποστολή</button>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const socketURL = 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained';
+let voices = [], socket = null, micContext = null, micStream = null, playContext = null;
+let playAt = 0, playing = [], muted = false, lastTurn = null, speechEndedAt = 0;
+
+function status(text, bad) { $('status').textContent = text; $('status').className = bad ? 'bad' : ''; }
+
+function showVoices() {
+  const set = $('voiceSet').value;
+  const list = voices.filter((v) => v.language_code === set);
+  $('voice').innerHTML = '<option value="">προεπιλογή του μοντέλου (Zephyr)</option>' +
+    list.map((v) => `<option value="${v.id}">${v.display_name} — ${v.gender}, ${v.pitch}</option>`).join('');
+  about();
+}
+function about() {
+  const voice = voices.find((v) => v.id === $('voice').value);
+  $('voiceAbout').textContent = voice ? `${voice.id}: ${voice.description}` : '';
+}
+$('voiceSet').onchange = () => { keep('voiceSet', $('voiceSet').value); showVoices(); };
+$('voice').onchange = () => { keep('voice', $('voice').value); about(); };
+const kept = (name) => { try { return localStorage.getItem('gemini.' + name) || ''; } catch { return ''; } };
+const keep = (name, value) => { try { localStorage.setItem('gemini.' + name, value); } catch {} };
+fetch('/api/gemini/voices').then((r) => r.json()).then((list) => {
+  if (list.error) throw new Error(list.error);
+  voices = list;
+  const counts = {};
+  for (const voice of voices) counts[voice.language_code] = (counts[voice.language_code] || 0) + 1;
+  const codes = Object.keys(counts).sort();
+  $('voiceSet').innerHTML = codes.map((code) => `<option value="${code}">${code} (${counts[code]})</option>`).join('');
+  $('languages').innerHTML = codes.map((code) => `<option value="${code}">`).join('');
+  if (codes.includes(kept('voiceSet'))) $('voiceSet').value = kept('voiceSet');
+  showVoices();
+  if (voices.some((v) => v.id === kept('voice') && v.language_code === $('voiceSet').value)) { $('voice').value = kept('voice'); about(); }
+}).catch((error) => status('Οι φωνές δεν φορτώθηκαν: ' + error.message, true));
+fetch('/api/gemini/models').then((r) => r.json()).then((list) => {
+  if (list.error) throw new Error(list.error);
+  $('model').innerHTML = list.map((m) => `<option value="${m.id}">${m.id}</option>`).join('');
+  if (list.some((m) => m.id === kept('model'))) $('model').value = kept('model');
+}).catch((error) => status('Τα μοντέλα δεν φορτώθηκαν: ' + error.message, true));
+$('language').value = kept('language');
+for (const name of ['model', 'language', 'thinking']) $(name).addEventListener('change', () => keep(name, $(name).value));
+
+function turn(who, text) {
+  const turns = $('turns');
+  turns.querySelector('.empty')?.remove();
+  if (!lastTurn || lastTurn.who !== who) {
+    const element = document.createElement('div');
+    element.className = 'turn ' + who;
+    element.innerHTML = `<small>${who === 'user' ? 'Εσείς' : 'Gemini'}</small><span></span>`;
+    turns.appendChild(element);
+    lastTurn = { who, span: element.querySelector('span'), small: element.querySelector('small') };
+  }
+  lastTurn.span.textContent += text;
+  turns.scrollTop = turns.scrollHeight;
+}
+
+function stopPlayback() {
+  for (const source of playing) { try { source.stop(); } catch {} }
+  playing = []; playAt = 0;
+}
+function play(base64) {
+  const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+  const samples = new Int16Array(bytes.buffer, 0, bytes.length >> 1);
+  const buffer = playContext.createBuffer(1, samples.length, 24000);
+  const channel = buffer.getChannelData(0);
+  for (let i = 0; i < samples.length; i++) channel[i] = samples[i] / 32768;
+  const source = playContext.createBufferSource();
+  source.buffer = buffer; source.connect(playContext.destination);
+  playAt = Math.max(playAt, playContext.currentTime + 0.05);
+  source.start(playAt); playAt += buffer.duration;
+  playing.push(source);
+  source.onended = () => { playing = playing.filter((s) => s !== source); };
+}
+
+function setup() {
+  const speech = {};
+  if ($('voice').value) speech.voiceConfig = { prebuiltVoiceConfig: { voiceName: $('voice').value } };
+  if ($('language').value.trim()) speech.languageCode = $('language').value.trim();
+  const generation = { responseModalities: ['AUDIO'] };
+  if (Object.keys(speech).length) generation.speechConfig = speech;
+  if ($('thinking').value) generation.thinkingConfig = { thinkingLevel: $('thinking').value };
+  return { setup: {
+    model: 'models/' + $('model').value,
+    generationConfig: generation,
+    systemInstruction: { parts: [{ text: $('instruction').value }] },
+    inputAudioTranscription: {},
+    outputAudioTranscription: {},
+  } };
+}
+
+async function startMic() {
+  micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+  micContext = new AudioContext({ sampleRate: 16000 });
+  const code = `registerProcessor('mic', class extends AudioWorkletProcessor {
+    constructor() { super(); this.kept = []; this.count = 0; }
+    process(inputs) {
+      const input = inputs[0][0];
+      if (input) { this.kept.push(input.slice()); this.count += input.length; }
+      if (this.count >= 1600) {
+        const all = new Float32Array(this.count); let at = 0;
+        for (const part of this.kept) { all.set(part, at); at += part.length; }
+        this.kept = []; this.count = 0; this.port.postMessage(all, [all.buffer]);
+      }
+      return true;
+    }
+  });`;
+  await micContext.audioWorklet.addModule(URL.createObjectURL(new Blob([code], { type: 'application/javascript' })));
+  const node = new AudioWorkletNode(micContext, 'mic');
+  node.port.onmessage = (event) => {
+    const floats = event.data;
+    let peak = 0;
+    const pcm = new Int16Array(floats.length);
+    for (let i = 0; i < floats.length; i++) {
+      const s = Math.max(-1, Math.min(1, floats[i]));
+      pcm[i] = s < 0 ? s * 32768 : s * 32767;
+      peak = Math.max(peak, Math.abs(s));
+    }
+    $('meter').firstElementChild.style.width = (muted ? 0 : Math.min(100, peak * 160)) + '%';
+    if (muted || socket?.readyState !== WebSocket.OPEN) return;
+    const bytes = new Uint8Array(pcm.buffer);
+    let binary = '';
+    for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+    socket.send(JSON.stringify({ realtimeInput: { audio: { data: btoa(binary), mimeType: 'audio/pcm;rate=16000' } } }));
+  };
+  micContext.createMediaStreamSource(micStream).connect(node);
+}
+
+function disconnect(message, bad) {
+  try { socket?.close(); } catch {}
+  socket = null;
+  micStream?.getTracks().forEach((track) => track.stop()); micStream = null;
+  micContext?.close(); micContext = null;
+  stopPlayback(); playContext?.close(); playContext = null;
+  $('connect').textContent = 'Σύνδεση'; $('connect').disabled = false;
+  $('mute').disabled = $('text').disabled = $('send').disabled = true;
+  $('meter').firstElementChild.style.width = '0';
+  status(message || 'Χωρίς σύνδεση.', bad);
+}
+
+async function connect() {
+  $('connect').disabled = true; lastTurn = null; muted = false; $('mute').textContent = 'Σίγαση μικροφώνου';
+  status('Σύνδεση…');
+  try {
+    playContext = new AudioContext({ sampleRate: 24000 });
+    if (!$('model').value) throw new Error('δεν έχει επιλεγεί μοντέλο');
+    const answer = await (await fetch('/api/gemini/token', { method: 'POST' })).json();
+    if (!answer.token) throw new Error(answer.error || 'δεν δόθηκε token');
+    await startMic();
+    const opened = socket = new WebSocket(socketURL + '?access_token=' + encodeURIComponent(answer.token));
+    opened.onopen = () => opened.send(JSON.stringify(setup()));
+    opened.onmessage = async (event) => {
+      const message = JSON.parse(typeof event.data === 'string' ? event.data : await event.data.text());
+      if (message.setupComplete) {
+        $('connect').textContent = 'Αποσύνδεση'; $('connect').disabled = false;
+        $('mute').disabled = $('text').disabled = $('send').disabled = false;
+        status('Συνδεδεμένο με ' + $('model').value + ' — μιλήστε.');
+      }
+      if (message.voiceActivity?.type === 'ACTIVITY_END') speechEndedAt = performance.now();
+      const content = message.serverContent;
+      if (!content) return;
+      if (content.interrupted) stopPlayback();
+      if (content.inputTranscription?.text) { turn('user', content.inputTranscription.text); speechEndedAt = performance.now(); }
+      if (content.outputTranscription?.text) turn('model', content.outputTranscription.text);
+      for (const part of content.modelTurn?.parts || []) {
+        if (!part.inlineData?.data) continue;
+        if (speechEndedAt && lastTurn?.who !== 'model') {
+          turn('model', '');
+          lastTurn.small.textContent = `Gemini · πρώτος ήχος ${Math.round(performance.now() - speechEndedAt)} ms μετά τα τελευταία σας λόγια`;
+          speechEndedAt = 0;
+        }
+        play(part.inlineData.data);
+      }
+    };
+    opened.onclose = (event) => { if (socket === opened) disconnect(event.code === 1000 ? 'Αποσυνδέθηκε.' : `Η σύνδεση έκλεισε (${event.code}): ${event.reason || 'χωρίς αιτία'}`, event.code !== 1000); };
+  } catch (error) {
+    disconnect('Αποτυχία: ' + error.message, true);
+  }
+}
+
+$('connect').onclick = () => (socket ? disconnect() : connect());
+$('mute').onclick = () => {
+  muted = !muted;
+  $('mute').textContent = muted ? 'Άνοιγμα μικροφώνου' : 'Σίγαση μικροφώνου';
+  if (muted && socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }));
+};
+function sendText() {
+  const text = $('text').value.trim();
+  if (!text || socket?.readyState !== WebSocket.OPEN) return;
+  socket.send(JSON.stringify({ clientContent: { turns: [{ role: 'user', parts: [{ text }] }], turnComplete: true } }));
+  turn('user', text); speechEndedAt = performance.now(); $('text').value = '';
+}
+$('send').onclick = sendText;
+$('text').onkeydown = (event) => { if (event.key === 'Enter') sendText(); };
+</script>
+</body>
+</html>

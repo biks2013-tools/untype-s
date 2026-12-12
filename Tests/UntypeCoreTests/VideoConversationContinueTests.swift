@@ -92,9 +92,9 @@ private let earlierRecord = VideoConversationRecord(provider: .gemini, model: "o
             == "wss://name.services.ai.azure.com/openai/v1/realtime?model=voice")
     #expect(throws: VideoDigestError.self) { try LiveVoiceWire.azureURL(endpoint: "name.openai.azure.com", deployment: "voice") }
     #expect(throws: VideoDigestError.self) { try LiveVoiceWire.azureURL(endpoint: "http://name.openai.azure.com", deployment: "voice") }
-    #expect(LiveVoiceProvider.azure.speaksOpenAI)
-    #expect(LiveVoiceProvider.openai.speaksOpenAI)
-    #expect(!LiveVoiceProvider.gemini.speaksOpenAI)
+    #expect((LiveVoiceProvider.azure.wire == .realtime))
+    #expect((LiveVoiceProvider.openai.wire == .realtime))
+    #expect(!(LiveVoiceProvider.gemini.wire == .realtime))
 }
 
 @Test func azureSettingsAreItsOwnAndNoneIsAssumed() throws {

@@ -285,7 +285,7 @@ extension UntypeCommand {
     }
 
     static let videoTalkUsage = """
-    usage: untype video-talk <video folder> [--provider gemini|openai|azure] [--continue <conversation .json>] [--llm-provider <provider> --llm-model <model>] [--audio-file <file> --seconds <n>]
+    usage: untype video-talk <video folder> [--provider gemini|openai|azure|openai-live] [--continue <conversation .json>] [--llm-provider <provider> --llm-model <model>] [--audio-file <file> --seconds <n>]
 
     Talks about a video of the library with a speech-to-speech model that has its transcript and a web search.
     Speak after "listening"; press Return to end. The conversation is saved in the video's folder.
@@ -407,7 +407,7 @@ extension UntypeCommand {
     }
 
     static let videoAgentUsage = """
-    usage: untype video-agent --llm-provider <provider> --llm-model <model> [--provider gemini|openai|azure] [--library <folder>] [--audio-file <file>]… [--text <message>]… [--aloud] [--lose-connection [--busy]]
+    usage: untype video-agent --llm-provider <provider> --llm-model <model> [--provider gemini|openai|azure|openai-live] [--library <folder>] [--audio-file <file>]… [--text <message>]… [--aloud] [--lose-connection [--busy]]
 
     The video agent by voice: new videos of the followed channels and of the topics, a chosen video made ready
     and talked about, followed and muted channels, web search. Press Return to end.

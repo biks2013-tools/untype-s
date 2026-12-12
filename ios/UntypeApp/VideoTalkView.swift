@@ -44,6 +44,53 @@ final class VideoTalkPhone: ObservableObject {
         earlierDocuments = folder.map(VideoConversationRecord.documents(in:)) ?? []
     }
 
+    /// Starts the agent's conversation again, as the last one was started.
+    private var restart: ((VideoConversationRecord.Saved?) -> Void)?
+
+    /// The agent asked for another conversation (FR-113): this one ends and
+    /// is kept, and a new one, or an earlier one continued, starts.
+    func switchTo(_ saved: VideoConversationRecord.Saved?) {
+        guard isTalking, let restart else { return }
+        DictationEngine.log.notice("video talk: the agent \(saved == nil ? "starts a new conversation" : "goes on with an earlier conversation", privacy: .public)")
+        Task {
+            // The tool's answer goes to the model first; then the microphone
+            // and the loudspeaker are let go before they are taken again.
+            try? await Task.sleep(for: .milliseconds(300))
+            end()
+            try? await Task.sleep(for: .milliseconds(700))
+            guard !isTalking else { return }
+            restart(saved)
+        }
+    }
+
+    /// The most earlier conversations given a title in one go.
+    private static let titlesAtOnce = 15
+    private var titling = false
+
+    /// Gives a title to the earlier conversations that have none (those kept
+    /// before FR-112, or ended while the model could not be reached), the
+    /// newest first, with the model of Refine. Without that model they stay
+    /// under their date.
+    func titleEarlier(_ entry: VideoDigestEntry?, library: URL?, settings: AppSettings) {
+        guard !titling, let config = try? settings.modelConfig(systemPrompt: "") else { return }
+        let untitled = earlier.filter { ($0.record.title ?? "").isEmpty && VideoConversationTitler.canTitle($0.record.turns) }.prefix(Self.titlesAtOnce)
+        guard !untitled.isEmpty else { return }
+        titling = true
+        Task {
+            let titler = VideoConversationTitler(llm: config)
+            var given = 0
+            for saved in untitled {
+                guard let title = try? await titler.title(for: saved.record.turns) else { continue }
+                let access = library?.startAccessingSecurityScopedResource() ?? false
+                if (try? VideoConversationRecord.setTitle(title, of: saved)) != nil { given += 1 }
+                if access { library?.stopAccessingSecurityScopedResource() }
+            }
+            DictationEngine.log.notice("video talk: \(given) of \(untitled.count) earlier conversations got a title")
+            titling = false
+            if given > 0 { loadEarlier(entry, library: library) }
+        }
+    }
+
     /// Deletes a saved conversation (the agent's: also the copies kept with
     /// the videos it opened). The documents written from it stay.
     func delete(_ saved: VideoConversationRecord.Saved, entry: VideoDigestEntry?, library: URL?) {
@@ -81,6 +128,10 @@ final class VideoTalkPhone: ObservableObject {
     func start(_ entry: VideoDigestEntry?, library: URL?, settings: AppSettings, videos: VideoDigestPhone, continuing: VideoConversationRecord.Saved? = nil, screen: PhoneScreen? = nil, typed: Bool = false) {
         guard !isTalking else { return }
         problem = nil
+        // What the agent needs to start another conversation itself (FR-113).
+        restart = entry == nil ? { [weak self] saved in
+            self?.start(nil, library: library, settings: settings, videos: videos, continuing: saved, screen: screen, typed: typed)
+        } : nil
         // During a call iOS gives the microphone to the call alone.
         guard typed || !PhoneCall.isActive else {
             problem = "A call is in progress: the microphone belongs to it."
@@ -123,11 +174,17 @@ final class VideoTalkPhone: ObservableObject {
                         videos.refresh()
                         NotificationCenter.default.post(name: .untypeFollowedChanged, object: nil)
                     }
-                }, continuing: continuing, phone: screen.map { PhoneTools(host: PhoneScreenHost(screen: $0)) }, typed: typed, transcribe: { url in
+                }, continuing: continuing, phone: screen.map { PhoneTools(host: PhoneScreenHost(screen: $0)) }, mail: settings.talkWorkMail ? WorkMail.tools() : nil, switcher: PhoneConversationSwitch(talk: self), typed: typed, transcribe: { url in
                     try await videos.transcribe(url, settings: settings)
                 })
             }
             conversation.onDemand = settings.talkOnDemand
+            // Its title, from what was said, when it ends (FR-112): with the model of Refine.
+            if let config = try? settings.modelConfig(systemPrompt: "") {
+                let titler = VideoConversationTitler(llm: config)
+                conversation.titler = { turns in try await titler.title(for: turns) }
+                conversation.onTitled = { [weak self] in self?.loadEarlier(entry, library: library) }
+            }
             // Counts and times only (the core never logs what is said or searched).
             conversation.onEvent = { line in DictationEngine.log.notice("\(line, privacy: .public)") }
             self.conversation = conversation
@@ -215,6 +272,15 @@ final class VideoTalkPhone: ObservableObject {
     func applySearch(_ settings: AppSettings) {
         guard let conversation, isTalking, let search = try? settings.searchSettings() else { return }
         conversation.searchSettings = search
+    }
+}
+
+/// The agent's way to end the conversation going on and start another (FR-113).
+struct PhoneConversationSwitch: ConversationSwitch {
+    weak var talk: VideoTalkPhone?
+
+    func switchTo(_ saved: VideoConversationRecord.Saved?) async {
+        await talk?.switchTo(saved)
     }
 }
 
@@ -323,15 +389,31 @@ struct VideoTalkView: View {
                             .buttonStyle(.bordered)
                             .disabled(settings.talkProvider == nil)
                         } else {
+                            // Talk goes on with the latest conversation, until New is asked for (FR-112).
                             Button {
-                                begin(continuing: nil)
+                                begin(continuing: talk.earlier.first)
                             } label: {
                                 Label(settings.talkTyped ? "Chat" : "Talk", systemImage: settings.talkTyped ? "keyboard" : "waveform.and.mic").frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.borderedProminent)
                             .disabled(settings.talkProvider == nil)
+                            if !talk.earlier.isEmpty {
+                                Button {
+                                    begin(continuing: nil)
+                                } label: {
+                                    Label("New", systemImage: "plus")
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(settings.talkProvider == nil)
+                            }
                         }
                     }
+                }
+
+                if !talk.isTalking, reading == nil, let latest = talk.earlier.first {
+                    Text("\(settings.talkTyped ? "Chat" : "Talk") goes on with: \(Self.name(latest)). New starts another conversation.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 }
 
                 if !(talk.isTalking ? talk.typed : settings.talkTyped) {
@@ -356,8 +438,11 @@ struct VideoTalkView: View {
                         .foregroundStyle(.orange)
                 }
                 if let reading {
+                    if let title = reading.record.title, !title.isEmpty {
+                        Text(title).font(.subheadline.weight(.semibold))
+                    }
                     HStack {
-                        Text("\(reading.record.started.formatted(date: .abbreviated, time: .shortened)) · \(reading.record.provider.title)").font(.footnote).foregroundStyle(.secondary)
+                        Text("\(reading.record.lastActive.formatted(date: .abbreviated, time: .shortened)) · \(reading.record.provider.title)").font(.footnote).foregroundStyle(.secondary)
                         Spacer()
                         Button("Delete", role: .destructive) { deleting = reading }.font(.footnote)
                         Button("Close") { self.reading = nil }.font(.footnote)
@@ -381,9 +466,16 @@ struct VideoTalkView: View {
                         if !talk.earlier.isEmpty {
                             Menu("Earlier conversations (\(talk.earlier.count))") {
                                 ForEach(talk.earlier) { saved in
-                                    Button("\(saved.record.started.formatted(date: .abbreviated, time: .shortened)) · \(saved.record.turns.count) turns") { reading = saved }
+                                    Button { reading = saved } label: {
+                                        Text(Self.name(saved))
+                                        if let title = saved.record.title, !title.isEmpty {
+                                            Text("\(saved.record.lastActive.formatted(date: .abbreviated, time: .shortened)) · \(saved.record.turns.count) turns")
+                                        }
+                                    }
                                 }
                             }
+                            // As listed, the latest on top: a menu that opens upwards would turn the order over.
+                            .menuOrder(.fixed)
                         }
                         if !talk.earlierDocuments.isEmpty {
                             Menu("Documents (\(talk.earlierDocuments.count))") {
@@ -408,7 +500,10 @@ struct VideoTalkView: View {
         // No open microphone to a paid service once the sheet is left. In
         // another app the conversation goes on (plan-088), until End.
         .onDisappear { talk.end() }
-        .onAppear { talk.loadEarlier(entry, library: library) }
+        .onAppear {
+            talk.loadEarlier(entry, library: library)
+            talk.titleEarlier(entry, library: library, settings: settings)
+        }
         .sheet(item: $talk.document) { document in
             WrittenDocumentView(document: document, library: library) {
                 talk.deleteDocument(document.file, entry: entry, library: library)
@@ -462,6 +557,14 @@ struct VideoTalkView: View {
             }
         }
         .interactiveDismissDisabled(talk.isTalking)
+    }
+
+    /// A saved conversation in a list: its title, or its date while it has none.
+    private static func name(_ saved: VideoConversationRecord.Saved) -> String {
+        if let title = saved.record.title, !title.isEmpty {
+            return title
+        }
+        return "\(saved.record.lastActive.formatted(date: .abbreviated, time: .shortened)) · \(saved.record.turns.count) turns"
     }
 
     /// Starts a conversation: a new one, or the one being read, continued.

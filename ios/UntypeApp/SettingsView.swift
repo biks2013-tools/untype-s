@@ -5,6 +5,7 @@ struct SettingsView: View {
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.dismiss) private var dismiss
     @State private var newWord = ""
+    @State private var workMailState: (ready: Bool, text: String)?
     @State private var wordProblem: String?
 
     var body: some View {
@@ -62,20 +63,42 @@ struct SettingsView: View {
                     if settings.talkProvider == .gemini {
                         KeyField(title: "Google key", name: AppSettings.geminiKeyName)
                             .id("talk." + AppSettings.geminiKeyName)
-                        plainField("Model (for example: gemini-3.8-live)", $settings.talkGeminiModel)
+                        plainField("Model (for example: gemini-4-live)", $settings.talkGeminiModel)
+                        NavigationLink {
+                            VoicePickerView()
+                        } label: {
+                            LabeledContent("Voice") {
+                                Text(settings.talkGeminiVoice.isEmpty ? "The model's own" : "\(settings.talkGeminiVoiceName) (\(settings.talkGeminiVoice))")
+                            }
+                        }
+                        plainField("Language of the voice (for example: el-GR)", $settings.talkGeminiVoiceLanguage)
                     }
                     if settings.talkProvider == .openai {
                         KeyField(title: "OpenAI key", name: AppSettings.openAIKeyName)
                         plainField("Model (for example: gpt-realtime-2.1)", $settings.talkOpenAIModel)
                         plainField("Writes down what you say (for example: gpt-4o-transcribe)", $settings.talkOpenAITranscriptionModel)
+                        voicePicker(.openai, $settings.talkOpenAIVoice)
+                    }
+                    if settings.talkProvider == .openaiLive {
+                        KeyField(title: "OpenAI key", name: AppSettings.openAIKeyName)
+                        plainField("Model (for example: gpt-live-1.1)", $settings.talkLiveModel)
+                        plainField("Model behind it (for example: gpt-5.6-luna)", $settings.talkLiveBackendModel)
+                        voicePicker(.openaiLive, $settings.talkLiveVoice)
                     }
                     if settings.talkProvider == .azure {
                         KeyField(title: "Azure key", name: AppSettings.azureTalkKeyName)
                         plainField("Endpoint (for example: https://name.openai.azure.com)", $settings.talkAzureEndpoint)
                         plainField("Realtime deployment (for example: gpt-realtime-2.1)", $settings.talkAzureDeployment)
                         plainField("Transcription deployment (for example: gpt-4o-transcribe)", $settings.talkAzureTranscription)
+                        voicePicker(.azure, $settings.talkOpenAIVoice)
                     }
                     if settings.talkProvider != nil {
+                        Picker("Speaking pace", selection: $settings.talkPaceRaw) {
+                            Text("The model's own").tag("")
+                            ForEach(LiveVoicePace.allCases, id: \.rawValue) { pace in
+                                Text(pace.title).tag(pace.rawValue)
+                            }
+                        }
                         KeyField(title: "Tavily key (web search)", name: AppSettings.searchKeyName)
                         LabeledContent("Results of a search") { numberField("1–20", $settings.searchResults) }
                         LabeledContent("Results with their content") { numberField("0 or more", $settings.searchContents) }
@@ -84,8 +107,23 @@ struct SettingsView: View {
                 } header: {
                     Text("Talking about a video")
                 } footer: {
-                    Text("In Videos, swipe a video and tap Talk: a voice model that has the video's transcript and a web search answers aloud. The provider charges each minute. The Google key is the same one as for Google Gemini above. Azure: the realtime and transcription models deployed in your Azure OpenAI (Microsoft Foundry) resource, with that resource's key.")
+                    Text("In Videos, swipe a video and tap Talk: a voice model that has the video's transcript and a web search answers aloud. The provider charges each minute. The Google key is the same one as for Google Gemini above. Gemini: choose the voice from the service's list and mark the ones you like as favourites; without a language of the voice, a voice speaks with an American accent. GPT-Live listens and speaks all the time and hands every question about the material, and every tool, to the model behind it: both are charged, and it has no written conversations. Speaking pace: OpenAI Realtime changes the speed of the sound exactly; the other models are asked to speak slower or faster and follow it loosely. Azure: the realtime and transcription models deployed in your Azure OpenAI (Microsoft Foundry) resource, with that resource's key.")
                 }
+
+                Section {
+                    Toggle("Work mail and calendar", isOn: $settings.talkWorkMail)
+                        .disabled(!WorkMail.isBuilt)
+                    if settings.talkWorkMail || !WorkMail.isBuilt {
+                        Text(workMailState?.text ?? "Checking…")
+                            .font(.footnote)
+                            .foregroundStyle(workMailState?.ready == false ? .red : .secondary)
+                    }
+                } header: {
+                    Text("Microsoft 365")
+                } footer: {
+                    Text("The video agent can then read your work mail, prepare emails as drafts and read your work calendar. It uses the sign-in of the M365Mail app on this phone and cannot send, move or delete anything: a draft waits in Drafts for you. What it reads goes to the provider of the voice model, and what is said is kept with the saved conversation.")
+                }
+                .task(id: settings.talkWorkMail) { workMailState = await WorkMail.state() }
 
                 Section {
                     HStack {
@@ -129,6 +167,23 @@ struct SettingsView: View {
                 }
             }
         }
+    }
+
+    /// OpenAI names its voices in its documentation and has no list to read:
+    /// the known ones to choose from, and any other name by typing it.
+    @ViewBuilder
+    private func voicePicker(_ provider: LiveVoiceProvider, _ voice: Binding<String>) -> some View {
+        let known = provider.knownVoices
+        Picker("Voice", selection: voice) {
+            Text("The model's own").tag("")
+            ForEach(known, id: \.self) { name in
+                Text(LiveVoiceProvider.liveVoiceNotes[name].map { "\(name) — \($0)" } ?? name).tag(name)
+            }
+            if !voice.wrappedValue.isEmpty, !known.contains(voice.wrappedValue) {
+                Text(voice.wrappedValue).tag(voice.wrappedValue)
+            }
+        }
+        plainField("Voice by name (any other the service has)", voice)
     }
 
     private func plainField(_ title: String, _ text: Binding<String>) -> some View {

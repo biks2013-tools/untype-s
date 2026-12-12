@@ -1,0 +1,27 @@
+# untype for iPhone and iPad with the user's work mail and calendar (FR-111).
+# It adds to project.yml the M365Kit library of the M365Mail app, which is in a
+# private repository checked out next to this one (../../m365mail-ios), and the
+# keychain group the two apps share. Generate with:
+#   xcodegen generate --spec project-m365.yml
+# project.yml alone builds untype without this feature.
+include:
+  - project.yml
+packages:
+  M365Kit:
+    path: ../../m365mail-ios
+targets:
+  untype:
+    info:
+      properties:
+        # The team's prefix, to name the shared keychain group (WorkMail.swift).
+        AppIdentifierPrefix: $(AppIdentifierPrefix)
+    entitlements:
+      properties:
+        # The app's own group first (the default for new items: the provider keys
+        # stay where they are), then the group shared with M365Mail.
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)com.biks2013.untype
+          - $(AppIdentifierPrefix)com.biks2013.m365
+    dependencies:
+      - package: M365Kit
+        product: M365Kit

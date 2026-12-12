@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="el">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>voice-lab · OpenAI</title>
+<link rel="stylesheet" href="/lab.css">
+</head>
+<body>
+<nav><a href="/">voice-lab</a><a href="/gemini">Gemini Live</a><a class="here" href="/openai">OpenAI</a></nav>
+<main>
+  <section class="panel">
+    <h1>OpenAI: GPT-Live και Realtime</h1>
+    <p class="sub">Οι ρυθμίσεις ισχύουν από την επόμενη σύνδεση.</p>
+
+    <label for="api">Υπηρεσία</label>
+    <select id="api">
+      <option value="live">GPT-Live (ακούει και μιλά συνεχώς)</option>
+      <option value="realtime">Realtime (όπως το χρησιμοποιεί το untype)</option>
+    </select>
+
+    <label for="model">Μοντέλο</label>
+    <select id="model"><option value="">φόρτωση…</option></select>
+    <div class="hint">Όσα μοντέλα της υπηρεσίας βλέπει το κλειδί σας.</div>
+
+    <label for="voice">Φωνή</label>
+    <input type="text" id="voice" list="voices" placeholder="κενό: η φωνή του μοντέλου" autocomplete="off">
+    <datalist id="voices"></datalist>
+    <div class="hint" id="voiceAbout">Διαλέξτε από τη λίστα ή γράψτε το όνομα μιας φωνής.</div>
+
+    <div id="realtimeOnly">
+      <label for="transcription">Μοντέλο που γράφει όσα λέτε</label>
+      <input type="text" id="transcription" placeholder="π.χ. gpt-4o-transcribe" autocomplete="off">
+      <div class="hint">Κενό: δεν ζητείται κείμενο για τα λόγια σας.</div>
+    </div>
+
+    <label for="instruction">Οδηγία προς το μοντέλο</label>
+    <textarea id="instruction">Είσαι ένας φιλικός συνομιλητής. Μιλάς πάντα ελληνικά, με φυσικό, καθημερινό λόγο και σύντομες απαντήσεις. Όταν ο χρήστης πει κάτι στα αγγλικά (ονόματα, τεχνικούς όρους), το καταλαβαίνεις και συνεχίζεις στα ελληνικά.</textarea>
+
+    <label class="check"><input type="checkbox" id="silent"> Χωρίς μικρόφωνο (μόνο γραπτά μηνύματα)</label>
+
+    <div class="row" style="margin-top:16px">
+      <button class="primary" id="connect">Σύνδεση</button>
+      <button id="mute" disabled>Σίγαση μικροφώνου</button>
+    </div>
+    <div id="meter"><div></div></div>
+    <p id="status">Χωρίς σύνδεση.</p>
+    <div class="hint">Η σύνδεση γίνεται με WebRTC: το πρόγραμμα περιήγησης αφαιρεί την ηχώ των ηχείων.</div>
+  </section>
+
+  <section class="panel">
+    <div id="turns"><p class="empty">Πατήστε «Σύνδεση» και μιλήστε.<br>Εδώ γράφονται όσα λέτε και όσα απαντά το μοντέλο.</p></div>
+    <div class="row" id="say">
+      <input type="text" id="text" placeholder="…ή γράψτε κάτι" disabled>
+      <button id="send" disabled>Αποστολή</button>
+    </div>
+    <div class="hint" id="textAbout"></div>
+    <details>
+      <summary>Γεγονότα της σύνδεσης</summary>
+      <pre id="events"></pre>
+    </details>
+    <audio id="sound" autoplay></audio>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+// The voices each service names in its documentation (2026-12); any other name can be typed.
+const voiceNames = {
+  realtime: ['alloy', 'ash', 'ballad', 'coral', 'echo', 'sage', 'shimmer', 'verse', 'marin', 'cedar'],
+  live: ['marin', 'cedar', 'pearl', 'quartz', 'ripple', 'halo', 'vesper', 'willow', 'stone', 'gleam', 'meridian', 'bossa', 'tempo', 'beacon', 'delta', 'cinder',
+    'calandria', 'compas', 'hornero', 'luciernaga', 'destello', 'nuri', 'juni', 'flitz', 'brise', 'sillage', 'nira', 'harema', 'shida', 'noeul'],
+};
+let models = { live: [], realtime: [] };
+let peer = null, channel = null, mic = null, meterContext = null, meterTimer = null;
+let muted = false, lastTurn = null, speechEndedAt = 0, counts = {};
+
+const kept = (name) => { try { return localStorage.getItem('openai.' + name) || ''; } catch { return ''; } };
+const keep = (name, value) => { try { localStorage.setItem('openai.' + name, value); } catch {} };
+function status(text, bad) { $('status').textContent = text; $('status').className = bad ? 'bad' : ''; }
+
+function showAPI() {
+  const api = $('api').value;
+  $('model').innerHTML = models[api].map((id) => `<option value="${id}">${id}</option>`).join('');
+  if (models[api].includes(kept('model.' + api))) $('model').value = kept('model.' + api);
+  $('voices').innerHTML = voiceNames[api].map((name) => `<option value="${name}">`).join('');
+  $('voice').value = kept('voice.' + api);
+  $('realtimeOnly').style.display = api === 'realtime' ? '' : 'none';
+  $('textAbout').textContent = api === 'live'
+    ? 'GPT-Live: το γραπτό κείμενο δίνεται στο μοντέλο ως κάτι που πρέπει να πει (δεν υπάρχει γραπτό μήνυμα χρήστη).'
+    : '';
+}
+$('api').value = kept('api') || 'live';
+$('transcription').value = kept('transcription');
+$('api').onchange = () => { keep('api', $('api').value); showAPI(); };
+$('model').onchange = () => keep('model.' + $('api').value, $('model').value);
+$('voice').onchange = () => keep('voice.' + $('api').value, $('voice').value.trim());
+$('transcription').onchange = () => keep('transcription', $('transcription').value.trim());
+showAPI();
+fetch('/api/openai/models').then((r) => r.json()).then((list) => {
+  if (list.error) throw new Error(list.error);
+  models = list; showAPI();
+}).catch((error) => status('Τα μοντέλα δεν φορτώθηκαν: ' + error.message, true));
+
+function turn(who, text) {
+  const turns = $('turns');
+  turns.querySelector('.empty')?.remove();
+  if (!lastTurn || lastTurn.who !== who) {
+    const element = document.createElement('div');
+    element.className = 'turn ' + who;
+    element.innerHTML = `<small>${who === 'user' ? 'Εσείς' : 'Μοντέλο'}</small><span></span>`;
+    turns.appendChild(element);
+    lastTurn = { who, span: element.querySelector('span'), small: element.querySelector('small') };
+  }
+  lastTurn.span.textContent += text;
+  turns.scrollTop = turns.scrollHeight;
+}
+
+function noted(type, detail) {
+  counts[type] = (counts[type] || 0) + 1;
+  // Each kind once with its count; an error with what it says.
+  $('events').textContent = Object.entries(counts).map(([name, count]) => `${name} ×${count}`).join('\n') + (detail ? `\n! ${detail}` : '');
+}
+
+function session() {
+  const api = $('api').value, voice = $('voice').value.trim(), instructions = $('instruction').value;
+  if (api === 'live') {
+    const made = { model: $('model').value, instructions };
+    if (voice) made.audio = { output: { voice } };
+    return made;
+  }
+  const input = { turn_detection: { type: 'semantic_vad' } };
+  if ($('transcription').value.trim()) input.transcription = { model: $('transcription').value.trim() };
+  const audio = { input };
+  if (voice) audio.output = { voice };
+  return { type: 'realtime', model: $('model').value, instructions, output_modalities: ['audio'], audio };
+}
+
+function received(event) {
+  noted(event.type, event.type === 'error' ? (event.error?.message || JSON.stringify(event).slice(0, 200)) : '');
+  switch (event.type) {
+    case 'session.started':   // GPT-Live
+    case 'session.created':   // Realtime
+      $('connect').textContent = 'Αποσύνδεση'; $('connect').disabled = false;
+      $('mute').disabled = $('silent').checked; $('text').disabled = $('send').disabled = false;
+      status('Συνδεδεμένο με ' + $('model').value + ($('silent').checked ? ' — γράψτε κάτι.' : ' — μιλήστε.'));
+      break;
+    // GPT-Live
+    case 'session.input_transcript.delta': turn('user', event.delta || ''); break;
+    case 'session.output_transcript.delta': turn('model', event.delta || ''); break;
+    // Realtime
+    case 'input_audio_buffer.speech_stopped': speechEndedAt = performance.now(); break;
+    case 'conversation.item.input_audio_transcription.delta': turn('user', event.delta || ''); break;
+    case 'response.output_audio_transcript.delta': turn('model', event.delta || ''); break;
+    case 'output_audio_buffer.started':
+      if (speechEndedAt) {
+        turn('model', '');
+        lastTurn.small.textContent = `Μοντέλο · πρώτος ήχος ${Math.round(performance.now() - speechEndedAt)} ms μετά τα τελευταία σας λόγια`;
+        speechEndedAt = 0;
+      }
+      break;
+    case 'error':
+      status('Σφάλμα: ' + (event.error?.message || 'άγνωστο'), true);
+      break;
+  }
+}
+
+function disconnect(message, bad) {
+  try { if (channel?.readyState === 'open' && $('api').value === 'live') channel.send(JSON.stringify({ type: 'session.close' })); } catch {}
+  const closing = peer;
+  peer = null; channel = null;
+  // GPT-Live finishes the session after session.close; give it a moment.
+  setTimeout(() => { try { closing?.close(); } catch {} }, 400);
+  mic?.getTracks().forEach((track) => track.stop()); mic = null;
+  clearInterval(meterTimer); meterContext?.close(); meterContext = null;
+  $('connect').textContent = 'Σύνδεση'; $('connect').disabled = false;
+  $('mute').disabled = $('text').disabled = $('send').disabled = true;
+  $('meter').firstElementChild.style.width = '0';
+  status(message || 'Χωρίς σύνδεση.', bad);
+}
+
+async function connect() {
+  $('connect').disabled = true; lastTurn = null; muted = false; counts = {}; $('events').textContent = '';
+  $('mute').textContent = 'Σίγαση μικροφώνου';
+  status('Σύνδεση…');
+  try {
+    if (!$('model').value) throw new Error('δεν έχει επιλεγεί μοντέλο');
+    meterContext = new AudioContext();
+    if ($('silent').checked) {
+      // A silent track: the connection needs one, the microphone is not asked for.
+      // It carries real frames of silence, so the session's time goes on.
+      const destination = meterContext.createMediaStreamDestination();
+      const quiet = meterContext.createGain();
+      quiet.gain.value = 0;
+      const source = meterContext.createOscillator();
+      source.connect(quiet).connect(destination);
+      source.start();
+      mic = destination.stream;
+    } else {
+      mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      const analyser = meterContext.createAnalyser();
+      meterContext.createMediaStreamSource(mic).connect(analyser);
+      const samples = new Float32Array(analyser.fftSize);
+      meterTimer = setInterval(() => {
+        analyser.getFloatTimeDomainData(samples);
+        let peak = 0;
+        for (const sample of samples) peak = Math.max(peak, Math.abs(sample));
+        $('meter').firstElementChild.style.width = (muted ? 0 : Math.min(100, peak * 160)) + '%';
+      }, 80);
+    }
+    const made = peer = new RTCPeerConnection();
+    made.ontrack = (event) => { $('sound').srcObject = event.streams[0]; };
+    made.onconnectionstatechange = () => {
+      if (peer === made && ['failed', 'closed', 'disconnected'].includes(made.connectionState)) disconnect('Η σύνδεση έκλεισε (' + made.connectionState + ').', true);
+    };
+    for (const track of mic.getTracks()) made.addTrack(track, mic);
+    channel = made.createDataChannel('oai-events');
+    channel.onmessage = (event) => { try { received(JSON.parse(event.data)); } catch {} };
+    await made.setLocalDescription(await made.createOffer());
+    if (made.iceGatheringState !== 'complete') {
+      await new Promise((done) => {
+        const timer = setTimeout(done, 3000);
+        made.addEventListener('icegatheringstatechange', () => { if (made.iceGatheringState === 'complete') { clearTimeout(timer); done(); } });
+      });
+    }
+    const response = await fetch('/api/openai/session', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ api: $('api').value, sdp: made.localDescription.sdp, session: session() }) });
+    const answer = await response.json();
+    const sdp = answer.sdp || answer.transport?.sdp;
+    if (!sdp) throw new Error(answer.error || 'η υπηρεσία δεν έδωσε απάντηση για τη σύνδεση');
+    if (peer !== made) return;
+    await made.setRemoteDescription({ type: 'answer', sdp });
+  } catch (error) {
+    disconnect('Αποτυχία: ' + error.message, true);
+  }
+}
+
+$('connect').onclick = () => (peer ? disconnect() : connect());
+$('mute').onclick = () => {
+  muted = !muted;
+  mic?.getAudioTracks().forEach((track) => { track.enabled = !muted; });
+  $('mute').textContent = muted ? 'Άνοιγμα μικροφώνου' : 'Σίγαση μικροφώνου';
+};
+function sendText() {
+  const text = $('text').value.trim();
+  if (!text || channel?.readyState !== 'open') return;
+  if ($('api').value === 'live') {
+    channel.send(JSON.stringify({ type: 'session.commentary.append', event_id: 'text_' + Date.now(), delegation_id: null, content: text }));
+  } else {
+    channel.send(JSON.stringify({ type: 'conversation.item.create', item: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] } }));
+    channel.send(JSON.stringify({ type: 'response.create' }));
+  }
+  turn('user', text); speechEndedAt = performance.now(); $('text').value = '';
+}
+$('send').onclick = sendText;
+$('text').onkeydown = (event) => { if (event.key === 'Enter') sendText(); };
+</script>
+</body>
+</html>

@@ -30,6 +30,29 @@ xcodebuild -project untype-ios.xcodeproj -scheme untype -configuration Release \
 xcrun devicectl device install app --device <udid> <folder>/Build/Products/Release-iphoneos/untype.app
 ```
 
+## With the work mail and calendar (Microsoft 365)
+
+The agent's work mail and calendar tools (FR-111) use `M365Kit`, the library of
+the M365Mail app, which is in a private repository. Check it out next to this
+one (`../../m365mail-ios` from this folder) and generate the project from the
+overlay spec instead:
+
+```
+xcodegen generate --spec project-m365.yml
+```
+
+It adds the package, the keychain group the two apps share
+(`<team>.com.biks2013.m365`) and `AppIdentifierPrefix` in Info.plist; the build
+commands are the same. M365Mail must be installed and signed in on the device,
+built from its own `ios/project.yml` (which names the same group). `project.yml`
+alone builds untype without these tools: Settings then shows the switch disabled.
+
+A debug build can check the tools from the Mac without a conversation: push
+`Documents/workmail-check.json` (`[{"tool": "mail_list", "arguments": {"folder": "inbox"}}]`)
+with `xcrun devicectl device copy to … --domain-type appDataContainer --domain-identifier com.biks2013.untype`,
+launch untype, and read `Documents/workmail-check-results.json`: the keys and
+counts of each answer, never the mail.
+
 ## State
 
 Meetings (2026-11-26, FR-84): the Meetings tab records a meeting with one tap

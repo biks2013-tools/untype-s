@@ -325,11 +325,18 @@ public final class PhoneTools: LiveVoiceToolbox, @unchecked Sendable {
     public var tools: [LiveVoiceTool] { Self.own }
 
     /// The instruction for the conversation that starts now.
-    public var instruction: String {
+    public var instruction: String { instruction(workCalendar: false) }
+
+    /// `workCalendar`: the conversation also has the tools of the user's work
+    /// calendar (`WorkMailTools`, FR-111), so it is not out of reach.
+    public func instruction(workCalendar: Bool) -> String {
         let today = formatter("EEEE yyyy-MM-dd, HH:mm").string(from: now())
+        let work = workCalendar
+            ? "calendar_events sees the calendars set up in the phone's own Calendar; the user's work calendar (Microsoft 365, Teams meetings) is read with work_calendar. When the user asks what they have on a day without saying which calendar, read both, and say an event once when both have it. show_event shows only an event of calendar_events."
+            : "calendar_events sees only the calendars set up in the phone's own Calendar. A work calendar kept only in Microsoft Teams or Outlook is not among them and you cannot read it: when the user asks for the Teams calendar, or when their work meetings are missing, say so and open it for them with open_teams_calendar."
         return Self.instruction + "\n" + [
             "You can also read the user's calendar (calendar_events) and bring an event on the screen (show_event). Now it is \(today) on the phone (time zone \(calendar.timeZone.identifier)): work out the day the user means from that and give it as YYYY-MM-DD.",
-            "calendar_events sees only the calendars set up in the phone's own Calendar. A work calendar kept only in Microsoft Teams or Outlook is not among them and you cannot read it: when the user asks for the Teams calendar, or when their work meetings are missing, say so and open it for them with open_teams_calendar.",
+            work,
             "When you say the events of a day, say the time and the title of each, in order, and the rest (place, people) only when asked or when it matters. Never name an event, a time or a person the tool did not give you; an empty list means nothing is in the calendar those days."
         ].joined(separator: "\n")
     }

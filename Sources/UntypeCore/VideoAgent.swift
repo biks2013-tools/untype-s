@@ -565,6 +565,8 @@ public enum VideoAgent {
     /// `transcribe`: makes a video's transcript in the library (the host's own pipeline and queue).
     /// `changed`: the library or the channels changed.
     /// `phone`: the phone's contacts and screen, where there is one (plan-088).
+    /// `mail`: the user's work mail and calendar, where the app reaches them (FR-111).
+    /// `switcher`: ends this conversation for a new or an earlier one, where the app can (FR-113).
     @MainActor
     public static func conversation(
         library: URL,
@@ -574,6 +576,8 @@ public enum VideoAgent {
         changed: (@Sendable () -> Void)? = nil,
         continuing: VideoConversationRecord.Saved? = nil,
         phone: PhoneTools? = nil,
+        mail: WorkMailTools? = nil,
+        switcher: ConversationSwitch? = nil,
         typed: Bool = false,
         transcribe: @escaping VideoAgentTools.Transcribe
     ) -> VideoConversation {
@@ -584,12 +588,21 @@ public enum VideoAgent {
         // The followed sites (FR-102), read by the web search's page reader.
         let sites = SiteTools(library: library, read: { [search] in try await search.read($0) }, budget: budget)
         sites.onChanged = changed
-        let instruction = VideoAgentTools.instruction + "\n" + SiteTools.instruction + (documents == nil ? "" : "\n" + VideoConversationDocuments.instruction) + (phone.map { "\n" + $0.instruction } ?? "")
+        // The agent's own earlier conversations (FR-113).
+        let history = ConversationTools(folder: conversations(in: library), library: library, switcher: switcher)
+        history.onChanged = changed
+        let instruction = VideoAgentTools.instruction + "\n" + SiteTools.instruction + "\n" + history.instruction + (documents == nil ? "" : "\n" + VideoConversationDocuments.instruction) + (phone.map { "\n" + $0.instruction(workCalendar: mail != nil) } ?? "") + (mail == nil ? "" : "\n" + WorkMailTools.instruction)
         // On a phone the agent also reaches the contacts and the screen (plan-088).
         let own = LiveVoiceToolboxes(tools, sites)
-        let toolbox: LiveVoiceToolbox = phone.map { LiveVoiceToolboxes(own, $0) } ?? own
+        var toolbox: LiveVoiceToolbox = phone.map { LiveVoiceToolboxes(own, $0) } ?? own
+        // And the user's work mail and calendar (FR-111).
+        if let mail {
+            toolbox = LiveVoiceToolboxes(toolbox, mail)
+        }
+        toolbox = LiveVoiceToolboxes(toolbox, history)
         let conversation = VideoConversation(title: "Video agent", instruction: instruction, toolbox: toolbox, search: search, keptIn: conversations(in: library), settings: settings, audio: audio, documents: documents, continuing: continuing, typed: typed)
         tools.onChanged = changed
+        history.currentFile = conversation.file
         // A continued conversation goes on being kept with the videos it opened.
         for path in continuing?.record.videos ?? [] {
             if let folder = try? VideoDigestFolder(url: library.appendingPathComponent(path, isDirectory: true)), FileManager.default.fileExists(atPath: folder.url.path) {

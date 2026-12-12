@@ -19,6 +19,10 @@ public struct VideoConversationSettings: Sendable, Equatable {
     public static let azureDeploymentKey = "UNTYPE_VIDEO_TALK_AZURE_DEPLOYMENT"
     public static let azureTranscriptionKey = "UNTYPE_VIDEO_TALK_AZURE_TRANSCRIPTION_DEPLOYMENT"
     public static let azureKeyKey = "UNTYPE_VIDEO_TALK_AZURE_API_KEY"
+    /// OpenAI GPT-Live (FR-110): the voice model and the model behind it
+    /// that thinks and calls the tools. The key is `OPENAI_API_KEY`.
+    public static let liveModelKey = "UNTYPE_VIDEO_TALK_OPENAI_LIVE_MODEL"
+    public static let liveBackendModelKey = "UNTYPE_VIDEO_TALK_OPENAI_LIVE_BACKEND_MODEL"
 
     public var provider: LiveVoiceProvider
     public var model: String
@@ -29,8 +33,20 @@ public struct VideoConversationSettings: Sendable, Equatable {
     public var endpoint: String?
     public var searchKey: String
     public var search: WebSearchSettings
+    /// Gemini: the preset voice the model speaks with and the language of
+    /// that voice (FR-109). Nil: not sent, the service uses its own.
+    public var voice: String?
+    public var voiceLanguage: String?
+    /// How fast the model speaks (FR-110). Nil: the model's own pace.
+    public var pace: LiveVoicePace?
+    /// GPT-Live: the model behind the voice.
+    public var backendModel: String?
 
-    public init(provider: LiveVoiceProvider, model: String, apiKey: String, transcriptionModel: String?, endpoint: String? = nil, searchKey: String, search: WebSearchSettings) {
+    public init(provider: LiveVoiceProvider, model: String, apiKey: String, transcriptionModel: String?, endpoint: String? = nil, searchKey: String, search: WebSearchSettings, voice: String? = nil, voiceLanguage: String? = nil, pace: LiveVoicePace? = nil, backendModel: String? = nil) {
+        self.voice = voice
+        self.voiceLanguage = voiceLanguage
+        self.pace = pace
+        self.backendModel = backendModel
         self.provider = provider
         self.model = model
         self.apiKey = apiKey
@@ -60,11 +76,15 @@ public struct VideoConversationSettings: Sendable, Equatable {
             let raw = value(providerKey)
             provider = LiveVoiceProvider(rawValue: raw.lowercased())
             if provider == nil, !raw.isEmpty {
-                throw VideoDigestError.configuration("\(providerKey) must be gemini, openai or azure, not “\(raw)”.")
+                throw VideoDigestError.configuration("\(providerKey) must be gemini, openai, azure or openai-live, not “\(raw)”.")
             }
         }
-        var model = "", apiKey = "", transcription: String?, endpoint: String?
+        var model = "", apiKey = "", transcription: String?, endpoint: String?, backend: String?
         switch provider {
+        case .openaiLive:
+            model = value(liveModelKey)
+            backend = value(liveBackendModelKey)
+            apiKey = value(openAIKeyKey)
         case .gemini:
             model = value(geminiModelKey)
             apiKey = value(geminiKeyKey)
@@ -88,7 +108,7 @@ public struct VideoConversationSettings: Sendable, Equatable {
         guard let provider, let search, missing.isEmpty else {
             throw VideoDigestError.configuration("Talking about a video needs these settings in ~/.tool-agents/untype/.env: \(missing.joined(separator: ", ")). (What each one is: docs/design/configuration-guide.md, “Talking about a video”.)")
         }
-        return VideoConversationSettings(provider: provider, model: model, apiKey: apiKey, transcriptionModel: transcription, endpoint: endpoint, searchKey: searchKey, search: search)
+        return VideoConversationSettings(provider: provider, model: model, apiKey: apiKey, transcriptionModel: transcription, endpoint: endpoint, searchKey: searchKey, search: search, backendModel: backend)
     }
 }
 
@@ -231,13 +251,23 @@ public struct VideoConversationRecord: Codable, Sendable, Equatable {
     /// The video agent's: the videos it opened, as paths from the library
     /// (each keeps a copy of the conversation). Nil for a video's own.
     public var videos: [String]?
+    /// What the conversation was about, in a few words (FR-112); nil until
+    /// a model gave it one.
+    public var title: String?
 
-    public init(provider: LiveVoiceProvider, model: String, started: Date, turns: [VideoConversationTurn], videos: [String]? = nil) {
+    public init(provider: LiveVoiceProvider, model: String, started: Date, turns: [VideoConversationTurn], videos: [String]? = nil, title: String? = nil) {
         self.provider = provider
         self.model = model
         self.started = started
         self.turns = turns
         self.videos = videos
+        self.title = title
+    }
+
+    /// When something was last said in it: a conversation that was continued
+    /// is as new as its last turn.
+    public var lastActive: Date {
+        max(started, turns.last?.at ?? started)
     }
 }
 
@@ -266,7 +296,80 @@ extension VideoConversationRecord {
         return files.filter { $0.pathExtension == "json" }.compactMap { file in
             (try? VideoDigestInbox.decoder.decode(VideoConversationRecord.self, from: Data(contentsOf: file))).map { Saved(file: file, record: $0) }
         }
-        .sorted { $0.record.started > $1.record.started }
+        .sorted { ($0.record.lastActive, $0.file.lastPathComponent) > ($1.record.lastActive, $1.file.lastPathComponent) }
+    }
+
+    /// Writes a title into a saved conversation's file (FR-112).
+    public static func setTitle(_ title: String, of saved: Saved) throws -> Saved {
+        var record = saved.record
+        record.title = title
+        try VideoDigestInbox.encoder.encode(record).write(to: saved.file, options: .atomic)
+        return Saved(file: saved.file, record: record)
+    }
+}
+
+/// A conversation's title from what was said in it (FR-112): a few words
+/// from a language model, asked when the conversation ends.
+public struct VideoConversationTitler: Sendable {
+    /// The most of a conversation given to the model: its beginning and its end.
+    public static let characters = 8_000
+    /// The longest title kept.
+    public static let titleCharacters = 80
+
+    public let llm: LLMConfig
+
+    public init(llm: LLMConfig) {
+        self.llm = llm
+    }
+
+    static let prompt = [
+        "You name conversations for a list. You get a conversation between a user and an assistant.",
+        "Answer with one title of three to eight words that says what the conversation was about, specific enough to tell it from other conversations (the subject, the video, the person, the task).",
+        "Write it in the language the user spoke. No quotation marks, no period at the end, no words such as \"Conversation about\". Answer with the title only."
+    ].joined(separator: "\n")
+
+    /// Whether there is anything to name: something the user or the model said.
+    public static func canTitle(_ turns: [VideoConversationTurn]) -> Bool {
+        turns.contains { $0.role != .tool && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
+    /// What was said, without the tools' lines; of a long conversation the
+    /// beginning and the end.
+    static func request(_ turns: [VideoConversationTurn]) -> String {
+        let lines = turns.compactMap { turn -> String? in
+            let text = turn.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard turn.role != .tool, !text.isEmpty else { return nil }
+            return (turn.role == .user ? "USER: " : "ASSISTANT: ") + text
+        }
+        let whole = lines.joined(separator: "\n")
+        guard whole.count > characters else {
+            return whole
+        }
+        return String(whole.prefix(characters / 2)) + "\n[…]\n" + String(whole.suffix(characters / 2))
+    }
+
+    /// The model's answer as a title: its first line, without quotes or a final period.
+    static func cleaned(_ answer: String) -> String? {
+        let line = answer.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty } ?? ""
+        var title = line.trimmingCharacters(in: CharacterSet(charactersIn: "\"'“”«»‘’*#` "))
+        while title.hasSuffix(".") {
+            title.removeLast()
+        }
+        guard !title.isEmpty else {
+            return nil
+        }
+        return title.count > titleCharacters ? String(title.prefix(titleCharacters - 1)) + "…" : title
+    }
+
+    public func title(for turns: [VideoConversationTurn]) async throws -> String {
+        guard Self.canTitle(turns) else {
+            throw VideoDigestError.analysis("Nothing was said in the conversation.")
+        }
+        let answer = try await VideoDigestAnalyzer(llm: llm).call(system: Self.prompt, user: Self.request(turns))
+        guard let title = Self.cleaned(answer) else {
+            throw VideoDigestError.analysis("The model gave no title.")
+        }
+        return title
     }
 }
 
@@ -430,6 +533,12 @@ public final class VideoConversation: ObservableObject {
     /// The name of the conversation's file (and its documents' first part);
     /// set from the file of a conversation that is continued.
     private var name: String?
+    /// The conversation's title (FR-112): the earlier one's while it goes on, a new one when it ends.
+    private var recordTitle: String?
+    /// Gives a title from what was said, when the conversation ends; none: it stays without.
+    public var titler: (@Sendable ([VideoConversationTurn]) async throws -> String)?
+    /// The saved conversation got its title.
+    public var onTitled: (() -> Void)?
     private var stem: String { name ?? Self.stamp.string(from: started) }
     private let current = SessionBox()
     private var resumeHandle: String?
@@ -489,6 +598,7 @@ public final class VideoConversation: ObservableObject {
             turns = continuing.turns.filter { !$0.text.isEmpty }.enumerated().map { index, turn in
                 VideoConversationTurn(id: index, role: turn.role, text: turn.text, at: turn.at)
             }
+            recordTitle = continuing.title
             if sameFile {
                 // The file's own name, not one made again from the start
                 // (which depends on the time zone).
@@ -540,6 +650,11 @@ public final class VideoConversation: ObservableObject {
 
     public func start() async {
         guard state == .idle else {
+            return
+        }
+        guard !(typed && settings.provider == .openaiLive) else {
+            // It only listens and speaks: there is no written message to send it.
+            state = .ended("GPT-Live has no written conversations. Choose another voice model in Settings for those.")
             return
         }
         state = .connecting
@@ -627,7 +742,7 @@ public final class VideoConversation: ObservableObject {
         let session = LiveVoiceSession(
             .init(provider: settings.provider, model: settings.model, apiKey: settings.apiKey, transcriptionModel: settings.transcriptionModel, endpoint: settings.endpoint, instruction: seeded ?? instruction, tools: tools, resumeHandle: resumeHandle,
                   // Azure's realtime is not known to take it (plan-087): only OpenAI's.
-                  noiseReduction: settings.provider == .openai ? audio.noiseReduction : nil, textOnly: typed),
+                  noiseReduction: settings.provider == .openai ? audio.noiseReduction : nil, textOnly: typed, voice: settings.voice, voiceLanguage: settings.voiceLanguage, pace: settings.pace, backendModel: settings.backendModel),
             urlSession: urlSession
         )
         current.session = session
@@ -970,6 +1085,17 @@ public final class VideoConversation: ObservableObject {
         if let done = object["done"] as? String {
             return done
         }
+        // The earlier conversations (FR-113): how many, not which.
+        if let conversations = object["conversations"] as? [[String: Any]] {
+            return "\(conversations.count) conversations"
+        }
+        if let said = object["said"] as? String {
+            return "an earlier conversation [\(said.count.formatted()) characters]"
+        }
+        // The work mail (FR-111): how many emails, never whose or what.
+        if let emails = object["emails"] as? [[String: Any]] {
+            return "\(emails.count) emails"
+        }
         // The calendar: how many, not what (plan-089).
         if let events = object["events"] as? [[String: Any]] {
             return "\(events.count) events, \(object["days"] as? Int ?? 0) days from \(object["from"] as? String ?? "")"
@@ -998,6 +1124,7 @@ public final class VideoConversation: ObservableObject {
         let audio = self.audio
         Task { await audio.stop() }
         save()
+        retitle()
         onEvent("video talk: ended after \(Int(Date().timeIntervalSince(started))) s, \(answers) answers, \(interruptions) interrupted, \(toolCalls) tool calls\(reason == nil ? "" : " (closed by the service)")")
     }
 
@@ -1025,13 +1152,40 @@ public final class VideoConversation: ObservableObject {
         return formatter
     }()
 
+    /// Asks for a title from what was said so far (it changes as a
+    /// conversation goes on) and saves it with the conversation.
+    private func retitle() {
+        let said = turns.filter { !$0.text.isEmpty }
+        guard let titler, VideoConversationTitler.canTitle(said) else {
+            return
+        }
+        Task { [weak self] in
+            do {
+                let title = try await titler(said)
+                guard let self else { return }
+                self.recordTitle = title
+                // Into the files as they are now: the conversation may have gone on in another object since.
+                for folder in self.keptIn {
+                    let file = folder.appendingPathComponent(self.file.lastPathComponent)
+                    if let record = try? VideoDigestInbox.decoder.decode(VideoConversationRecord.self, from: Data(contentsOf: file)) {
+                        _ = try? VideoConversationRecord.setTitle(title, of: .init(file: file, record: record))
+                    }
+                }
+                self.onEvent("video talk: the conversation got a title of \(title.count) characters")
+                self.onTitled?()
+            } catch {
+                self?.onEvent("video talk: no title for the conversation (\(error.localizedDescription.prefix(120)))")
+            }
+        }
+    }
+
     private func save() {
         let said = turns.filter { !$0.text.isEmpty }
         guard !said.isEmpty else {
             return
         }
         do {
-            let record = try VideoDigestInbox.encoder.encode(VideoConversationRecord(provider: settings.provider, model: settings.model, started: started, turns: said, videos: videosKept))
+            let record = try VideoDigestInbox.encoder.encode(VideoConversationRecord(provider: settings.provider.recorded, model: settings.model, started: started, turns: said, videos: videosKept, title: recordTitle))
             for (index, folder) in keptIn.enumerated() {
                 // A video deleted meanwhile must not come back as a folder with only this file in it.
                 if index > 0, !FileManager.default.fileExists(atPath: folder.deletingLastPathComponent().path) {

@@ -114,6 +114,9 @@ struct RootView: View {
         }
         // Videos shared to untype (the share extension) start when the app opens.
         .onChange(of: scenePhase, initial: true) { _, phase in
+            #if DEBUG
+            if phase == .active { Task { await WorkMailCheck.runIfAsked() } }
+            #endif
             guard phase == .active, !meetings.isActive else {
                 return
             }
