@@ -186,8 +186,19 @@ public final class MeetingRecorder {
     private var silenceTimer: Timer?
     private var microphone: AVFoundationAudioSource?
     private var systemAudio: MeetingSystemAudioCapture?
-    private var micStream: MeetingSonioxStream?
-    private var callStream: MeetingSonioxStream?
+    /// Each side's live transcription: the stream in use changes when a
+    /// connection is lost and another is made.
+    private let micSlot = MeetingStreamSlot()
+    private let callSlot = MeetingStreamSlot()
+    /// Which stream of a side is the one in use (a lost one's late errors are not heard).
+    private var streamGeneration: [MeetingSide: Int] = [:]
+    /// The sides whose live transcription is being connected again.
+    private var reconnecting: Set<MeetingSide> = []
+    /// How long to wait before each side's next try, and since when its stream is up.
+    private var reconnectWaits: [MeetingSide: MeetingReconnectWait] = [:]
+    private var streamUpSince: [MeetingSide: TimeInterval] = [:]
+    /// Told when the live transcription of a side is lost (true) and when it is back (false).
+    public var onTranscriptionLost: (_ side: MeetingSide, _ lost: Bool) -> Void = { _, _ in }
     private var audioRecorder: MeetingAudioRecorder?
     /// Removes the call's sound from the microphone (echo cancellation on).
     private var echoCanceller: MeetingEchoCanceller?
@@ -230,10 +241,15 @@ public final class MeetingRecorder {
         do {
             // Audio starts first (the overlay's red trace moves at once);
             // chunks wait in each stream's queue until Soniox is connected.
+            streamGeneration = [:]
+            reconnecting = []
+            reconnectWaits = [:]
+            streamUpSince = [.you: startUptime, .call: startUptime]
             let micStream = makeStream(side: .you, options: options)
             let callStream = makeStream(side: .call, options: options)
-            self.micStream = micStream
-            self.callStream = callStream
+            let micSlot = micSlot, callSlot = callSlot
+            micSlot.replace(with: micStream)
+            callSlot.replace(with: callStream)
 
             var audioRecorder: MeetingAudioRecorder?
             if options.audio.sources != .none {
@@ -263,7 +279,7 @@ public final class MeetingRecorder {
             var echoCanceller: MeetingEchoCanceller?
             if options.echoCancellation {
                 echoCanceller = MeetingEchoCanceller.make(sampleRate: Self.sampleRate) { pcm, capturedAt in
-                    micStream.push(pcm)
+                    micSlot.push(pcm)
                     savedAudio?.push(pcm, side: .you, capturedAt: capturedAt)
                 }
                 if echoCanceller == nil {
@@ -281,7 +297,7 @@ public final class MeetingRecorder {
                 // transcript and of the audio file stay aligned.
                 let pcm = systemGate.filter(captured)
                 callWaveform.append(pcm: pcm, at: ProcessInfo.processInfo.systemUptime)
-                callStream.push(pcm)
+                callSlot.push(pcm)
                 savedAudio?.push(pcm, side: .call, capturedAt: capturedAt)
             }, onError: { [weak self] error in
                 dispatchMeeting { self?.fail("system audio: \(error.localizedDescription)") }
@@ -293,7 +309,7 @@ public final class MeetingRecorder {
             // the call application (2026-11-19, Teams; plan-072).
             let microphone = AVFoundationAudioSource(options: AVFoundationAudioSourceOptions(sampleRate: Self.sampleRate))
             self.microphone = microphone
-            try await Self.startMicrophone(microphone, waveform: micWaveform, stream: micStream, audio: savedAudio, echo: echo, gate: microphoneGate, sampleRate: Self.sampleRate) { [weak self] error in
+            try await Self.startMicrophone(microphone, waveform: micWaveform, stream: micSlot, audio: savedAudio, echo: echo, gate: microphoneGate, sampleRate: Self.sampleRate) { [weak self] error in
                 dispatchMeeting { self?.fail("microphone: \(error.localizedDescription)") }
             }
             try await Self.connect(micStream, callStream)
@@ -360,7 +376,7 @@ public final class MeetingRecorder {
         guard isRecording else {
             return 0
         }
-        let cut = [micStream, callStream].compactMap { $0?.cutAtLastSentenceEnd() }
+        let cut = [micSlot, callSlot].compactMap { $0.current?.cutAtLastSentenceEnd() }
         cut.forEach(add)
         return cut.count
     }
@@ -438,7 +454,7 @@ public final class MeetingRecorder {
     private nonisolated static func startMicrophone(
         _ microphone: AVFoundationAudioSource,
         waveform: UntypeWaveformBuffer,
-        stream: MeetingSonioxStream,
+        stream: MeetingStreamSlot,
         audio: MeetingAudioRecorder?,
         echo: MeetingEchoCanceller?,
         gate: MeetingMicrophoneGate,
@@ -492,7 +508,9 @@ public final class MeetingRecorder {
     }
 
     private func makeStream(side: MeetingSide, options: MeetingRecordingOptions) -> MeetingSonioxStream {
-        MeetingSonioxStream(
+        let generation = (streamGeneration[side] ?? 0) + 1
+        streamGeneration[side] = generation
+        return MeetingSonioxStream(
             side: side,
             options: options,
             diarize: side == .call || options.voiceSample != nil || options.roomSpeakers,
@@ -506,7 +524,7 @@ public final class MeetingRecorder {
                 dispatchMeeting { self?.silence.speechHeard(at: ProcessInfo.processInfo.systemUptime) }
             },
             onError: { [weak self] message in
-                dispatchMeeting { self?.fail("Soniox (\(side.rawValue)): \(message)") }
+                dispatchMeeting { self?.transcriptionLost(side, generation: generation, message: message) }
             },
             onInProgress: { [weak self] text in
                 dispatchMeeting { self?.onInProgress(side, text) }
@@ -523,12 +541,94 @@ public final class MeetingRecorder {
     private func checkSilence() {
         // While the user has a side paused, silence is not the end of the
         // meeting.
-        guard isRecording, let options, !microphoneGate.isPaused, !systemGate.isPaused,
+        // Nor while a side's live transcription is not connected: nothing can be heard.
+        guard isRecording, let options, !microphoneGate.isPaused, !systemGate.isPaused, reconnecting.isEmpty,
               silence.shouldStop(at: ProcessInfo.processInfo.systemUptime)
         else {
             return
         }
         Task { await stop(reason: .silence(minutes: options.silenceMinutes)) }
+    }
+
+    /// A side's live transcription lost its connection (the network, or the
+    /// service closed, ended or refused the stream). The recording goes on:
+    /// the audio is still saved, and the transcription is connected again,
+    /// as often as it takes, while the meeting is recorded. What was said in
+    /// between is in the audio only; the transcript gets one line that says so.
+    private func transcriptionLost(_ side: MeetingSide, generation: Int, message: String) {
+        guard isRecording, let options, streamGeneration[side] == generation, !reconnecting.contains(side) else {
+            return
+        }
+        reconnecting.insert(side)
+        let slot = side == .you ? micSlot : callSlot
+        // What the lost stream had heard of the line being spoken is kept.
+        if let pending = slot.replace(with: nil)?.abandon() {
+            add(pending)
+        }
+        let lostAt = ProcessInfo.processInfo.systemUptime
+        var wait = reconnectWaits[side] ?? MeetingReconnectWait()
+        var upFor: TimeInterval? = streamUpSince[side].map { lostAt - $0 }
+        onEvent("diagnostic.warning: [untype] meeting live transcription (\(side.rawValue)) lost its connection at \(Int(lostAt - startUptime)) s (\(message)); the recording goes on and the audio is still saved; connecting again")
+        onTranscriptionLost(side, true)
+        onInProgress(side, "")
+        Task { [weak self] in
+            var tries = 0
+            while let self, self.isRecording, self.reconnecting.contains(side) {
+                let seconds = wait.next(streamWasUpFor: upFor)
+                upFor = nil
+                self.reconnectWaits[side] = wait
+                if seconds > 0 {
+                    try? await Task.sleep(nanoseconds: UInt64(seconds) * 1_000_000_000)
+                    guard self.isRecording, self.reconnecting.contains(side) else { return }
+                }
+                tries += 1
+                // The new stream counts its times from now, and takes the audio from now.
+                let stream = self.makeStream(side: side, options: options)
+                slot.replace(with: stream)
+                var problem: String?
+                do {
+                    try await stream.start()
+                    // The service refuses a stream (the key, the balance, a limit) just
+                    // after it took the connection: connected is a stream that stays.
+                    try? await Task.sleep(nanoseconds: UInt64(MeetingReconnectWait.settleSeconds * 1_000_000_000))
+                    if stream.isLost {
+                        problem = "the service gave the stream up at once"
+                    }
+                } catch {
+                    problem = error.localizedDescription
+                }
+                guard self.isRecording, self.reconnecting.contains(side) else {
+                    // The meeting ended meanwhile: the stream is finished with the others.
+                    return
+                }
+                if let problem {
+                    if slot.current === stream {
+                        _ = slot.replace(with: nil)?.abandon()
+                    }
+                    if tries == 1 || tries % 10 == 0 {
+                        self.onEvent("diagnostic.warning: [untype] meeting live transcription (\(side.rawValue)) could not be connected again (try \(tries)): \(problem)")
+                    }
+                    continue
+                }
+                self.reconnecting.remove(side)
+                let now = ProcessInfo.processInfo.systemUptime
+                self.streamUpSince[side] = now
+                // The stop after silence counts from here: nothing was heard meanwhile.
+                self.silence.speechHeard(at: now)
+                let gap = Int((now - lostAt).rounded())
+                self.add(MeetingSegment(
+                    startMs: Int((lostAt - self.startUptime) * 1000),
+                    endMs: Int((now - self.startUptime) * 1000),
+                    side: side,
+                    speaker: nil,
+                    language: nil,
+                    text: "[The live transcription lost its connection here for \(gap) s. What was said meanwhile is in the audio only\(side == .call ? "; the speakers' numbers may differ from here on" : "").]"
+                ))
+                self.onEvent("diagnostic.info: [untype] meeting live transcription (\(side.rawValue)) is connected again after \(gap) s (\(tries) \(tries == 1 ? "try" : "tries"))")
+                self.onTranscriptionLost(side, false)
+                return
+            }
+        }
     }
 
     private func fail(_ message: String) {
@@ -560,9 +660,8 @@ public final class MeetingRecorder {
                 onEvent("diagnostic.info: [untype] meeting audio saved: \(url.lastPathComponent) (\(bytes / 1024) KB)")
             }
         }
-        let streams = [micStream, callStream].compactMap { $0 }
-        micStream = nil
-        callStream = nil
+        let streams = [micSlot, callSlot].compactMap { $0.replace(with: nil) }
+        reconnecting = []
         for stream in streams {
             for segment in await stream.finish() {
                 add(segment)
@@ -736,11 +835,64 @@ private func dispatchMeeting(_ work: @escaping @MainActor @Sendable () -> Void) 
     }
 }
 
+/// How long to wait before the next try to connect a side's live
+/// transcription again. The first try after a stream that held is at once;
+/// each try after a failure, or after a stream that did not hold, waits
+/// twice as long as the one before, up to `limit`. So a service that keeps
+/// refusing is asked every half minute, not every second.
+struct MeetingReconnectWait: Equatable, Sendable {
+    /// The longest wait, in seconds.
+    static let limit = 30
+    /// A stream that was up this long held: the waits start again.
+    static let heldSeconds: TimeInterval = 60
+    /// How long a new stream must stay before it counts as connected.
+    static let settleSeconds: TimeInterval = 3
+
+    private var seconds = 0
+
+    /// `streamWasUpFor`: how long the stream just lost had been up; nil
+    /// when the last try did not connect at all.
+    mutating func next(streamWasUpFor up: TimeInterval?) -> Int {
+        if let up, up >= Self.heldSeconds {
+            seconds = 0
+        }
+        let wait = seconds
+        seconds = min(max(1, seconds * 2), Self.limit)
+        return wait
+    }
+}
+
+/// One side's live transcription through a meeting: the Soniox stream in
+/// use, which is replaced when its connection is lost. Without a stream
+/// (between two connections) the audio pushed is not transcribed.
+final class MeetingStreamSlot: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stream: MeetingSonioxStream?
+
+    var current: MeetingSonioxStream? {
+        lock.withLock { stream }
+    }
+
+    /// Puts `new` in use; gives the stream that was.
+    @discardableResult
+    func replace(with new: MeetingSonioxStream?) -> MeetingSonioxStream? {
+        lock.withLock {
+            let old = stream
+            stream = new
+            return old
+        }
+    }
+
+    func push(_ pcm: Data) {
+        current?.push(pcm)
+    }
+}
+
 /// One Soniox real-time session of a meeting (one side of the call).
 /// Audio is sent in order through a single consumer task.
 final class MeetingSonioxStream: @unchecked Sendable {
     private let side: MeetingSide
-    private let socket: URLSessionRealtimeWebSocketClient
+    private let socket: any RealtimeWebSocketClient & Sendable
     private let configFrame: String
     private let lock = NSLock()
     private var aggregator: MeetingTokenAggregator
@@ -753,6 +905,15 @@ final class MeetingSonioxStream: @unchecked Sendable {
     private var sender: Task<Void, Never>?
     private var keepalive: Task<Void, Never>?
     private var finished = false
+    /// The stream is being ended on purpose: its closing is not a loss.
+    private var ending = false
+    /// The connection was lost, or the service refused or ended the stream.
+    private var lost = false
+
+    /// Whether the stream's connection was lost (told once through `onError`).
+    var isLost: Bool {
+        lock.withLock { lost }
+    }
     private var finishWaiter: CheckedContinuation<Void, Never>?
     private let onSegment: @Sendable (MeetingSegment) -> Void
     private let onSpeech: @Sendable () -> Void
@@ -776,14 +937,15 @@ final class MeetingSonioxStream: @unchecked Sendable {
         onSpeech: @escaping @Sendable () -> Void,
         onError: @escaping @Sendable (String) -> Void,
         onLiveText: (@Sendable (String) -> Void)? = nil,
-        onInProgress: (@Sendable (String) -> Void)? = nil
+        onInProgress: (@Sendable (String) -> Void)? = nil,
+        socket: (any RealtimeWebSocketClient & Sendable)? = nil
     ) {
         self.side = side
         self.voiceSample = voiceSample
         voiceFilter = voiceSample.map { MeetingUserVoiceFilter(leadMs: $0.leadMs, keepsOthers: roomSpeakers) }
         self.onLiveText = onLiveText
         self.onInProgress = onInProgress
-        socket = URLSessionRealtimeWebSocketClient(url: options.endpoint)
+        self.socket = socket ?? URLSessionRealtimeWebSocketClient(url: options.endpoint)
         configFrame = Self.configFrame(options: options, side: side, diarize: diarize)
         aggregator = MeetingTokenAggregator(side: side, offsetMs: offsetMs, roomSpeakers: roomSpeakers)
         (audio, audioContinuation) = AsyncStream<Data>.makeStream(bufferingPolicy: .unbounded)
@@ -818,6 +980,8 @@ final class MeetingSonioxStream: @unchecked Sendable {
                 self?.reportError(error.localizedDescription)
             },
             closed: { [weak self] in
+                // Closed by the other end while the meeting goes on: a loss, like an error.
+                self?.reportError("the connection was closed")
                 self?.markFinished()
             }
         ))
@@ -858,6 +1022,7 @@ final class MeetingSonioxStream: @unchecked Sendable {
     /// Ends the audio, waits (up to 8 s) for Soniox to finish, and returns
     /// the segments still pending.
     func finish() async -> [MeetingSegment] {
+        lock.withLock { ending = true }
         keepalive?.cancel()
         audioContinuation.finish()
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
@@ -876,6 +1041,18 @@ final class MeetingSonioxStream: @unchecked Sendable {
         }
         socket.close()
         return flushPending().map { [$0] } ?? []
+    }
+
+    /// Gives up a stream whose connection is lost: nothing more is sent or
+    /// heard on it. Returns the line that was being spoken, if any.
+    func abandon() -> MeetingSegment? {
+        lock.withLock { ending = true }
+        keepalive?.cancel()
+        sender?.cancel()
+        audioContinuation.finish()
+        socket.close()
+        markFinished()
+        return flushPending()
     }
 
     private func flushPending() -> MeetingSegment? {
@@ -925,6 +1102,8 @@ final class MeetingSonioxStream: @unchecked Sendable {
             segments.forEach(onSegment)
         }
         if object["finished"] as? Bool == true {
+            // The service ended the stream itself (its own limit) while the meeting goes on.
+            reportError("the service ended the stream")
             markFinished()
         }
     }
@@ -950,9 +1129,13 @@ final class MeetingSonioxStream: @unchecked Sendable {
 
     private func reportError(_ message: String) {
         lock.lock()
-        let done = finished
+        // Once: an error is often followed by the closing.
+        let tell = !finished && !ending && !lost
+        if !ending {
+            lost = true
+        }
         lock.unlock()
-        if !done {
+        if tell {
             onError(message)
         }
     }

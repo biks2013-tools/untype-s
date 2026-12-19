@@ -2979,6 +2979,13 @@ final class UntypeUIModel: ObservableObject {
             self?.transcriptFeed.end()
             self?.meetingFinished(reason: reason, folder: folder)
         }
+        // The live transcription lost its connection: the recording goes on (the audio is saved).
+        meetingRecorder.onTranscriptionLost = { [weak self] side, lost in
+            let which = side == .you ? "of the microphone" : "of the call"
+            self?.overlay?.showNotice(lost
+                ? "Live transcript \(which): connection lost. Still recording; connecting again…"
+                : "Live transcript \(which): connected again", seconds: lost ? 6 : 3)
+        }
         meetingRecorder.onSegment = { [weak self] segment in
             self?.transcriptFeed.add(segment)
         }
