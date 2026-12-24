@@ -100,7 +100,6 @@ final class LiveKeyboardPoster: @unchecked Sendable {
     private let queue = DispatchQueue(label: "untype.live-input-typing")
     private static let deleteKeyCode: CGKeyCode = 51
     private static let returnKeyCode: CGKeyCode = 36
-    private static let maxUnitsPerEvent = 20
 
     func apply(_ edit: LiveInputEdit) {
         queue.async {
@@ -136,8 +135,8 @@ final class LiveKeyboardPoster: @unchecked Sendable {
         for _ in 0..<edit.deleteCount {
             postKey(source: source, keyCode: deleteKeyCode, units: nil)
         }
-        for chunk in unicodeChunks(edit.insert) {
-            postKey(source: source, keyCode: 0, units: chunk)
+        for units in unicodeKeystrokes(edit.insert) {
+            postKey(source: source, keyCode: 0, units: units)
         }
     }
 
@@ -158,23 +157,12 @@ final class LiveKeyboardPoster: @unchecked Sendable {
         }
     }
 
-    /// Splits text into UTF-16 runs of at most `maxUnitsPerEvent` units
-    /// without splitting a character.
-    static func unicodeChunks(_ text: String) -> [[UniChar]] {
-        var chunks: [[UniChar]] = []
-        var current: [UniChar] = []
-        for character in text {
-            let units = Array(String(character).utf16)
-            if !current.isEmpty, current.count + units.count > maxUnitsPerEvent {
-                chunks.append(current)
-                current = []
-            }
-            current.append(contentsOf: units)
-        }
-        if !current.isEmpty {
-            chunks.append(current)
-        }
-        return chunks
+    /// The UTF-16 units of each keystroke: one character per key event, as
+    /// a keyboard sends them. A key event carrying several characters is
+    /// read as its first character only by web-based terminals (xterm.js
+    /// takes one character from the key press and drops the rest).
+    static func unicodeKeystrokes(_ text: String) -> [[UniChar]] {
+        text.map { Array(String($0).utf16) }
     }
 }
 
